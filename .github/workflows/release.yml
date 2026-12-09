@@ -19,7 +19,7 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Fetch GLM
         shell: bash
@@ -64,11 +64,11 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Cache Maya ${{ matrix.maya }} Devkit (include & lib)
         id: cache-devkit
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: deps/maya/Maya${{ matrix.maya }}
           key: maya-devkit-win64-${{ matrix.devkit_key }}
@@ -99,7 +99,7 @@ jobs:
 
       - name: Cache Embree ${{ env.EMBREE_VERSION }}
         id: cache-embree
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: deps/embree
           key: embree-win64-${{ env.EMBREE_VERSION }}
@@ -139,7 +139,7 @@ jobs:
           cmake --build "$ws\build\${{ matrix.maya }}" --config Release --target INSTALL --parallel
 
       - name: Upload Maya ${{ matrix.maya }} plugin artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mll-${{ matrix.maya }}
           path: stage/MayaIntersectionMarker/plug-ins/win64/${{ matrix.maya }}/MayaIntersectionMarker.mll
@@ -150,17 +150,17 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download all plugin artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: mll-*
           path: downloaded-mlls
 
       - name: Restore Embree ${{ env.EMBREE_VERSION }} cache
         id: cache-embree
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: deps/embree
           key: embree-win64-${{ env.EMBREE_VERSION }}
@@ -205,7 +205,7 @@ jobs:
             -DestinationPath "$ws\dist\MayaIntersectionMarker.zip"
 
       - name: Upload release zip artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: MayaIntersectionMarker-win64
           path: dist/MayaIntersectionMarker.zip
