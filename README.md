@@ -22,7 +22,7 @@ your workflow.
 ## Installation
 Follow the steps below to install the Maya Intersection Marker plugin:
 
-1. **Download the ZIP File:** Navigate to the [Releases](https://github.com/yamahigashi/MayaIntersectionMarker/releases) page of this repository and download the latest [ZIP file](https://github.com/yamahigashi/MayaIntersectionMarker/releases/download/1.0.0/MayaIntersectionMarker.zip).
+1. **Download the ZIP File:** Navigate to the [Releases](https://github.com/yamahigashi/MayaIntersectionMarker/releases) page of this repository and download the latest [ZIP file](https://github.com/yamahigashi/MayaIntersectionMarker/releases/latest/download/MayaIntersectionMarker.zip).
 
 2. **Extract the ZIP File:** Once downloaded, extract the contents of the ZIP file.
 
@@ -34,10 +34,13 @@ Note: `%USERPROFILE%` is an environment variable that corresponds to the current
 Additionally, the Maya modules folder can be any location that has been configured in the `MAYA_MODULE_PATH` environment variable. Ensure that this environment variable is properly set if you wish to use a custom location for your Maya modules.
 
 ## Compatibility
-- Maya 2024 windows
-- Maya 2023 windows
-- Maya 2022 windows
-- Maya 2020 windows
+- Maya 2027 (Windows)
+- Maya 2026 (Windows)
+- Maya 2025 (Windows)
+- Maya 2024 (Windows)
+- Maya 2023 (Windows)
+- Maya 2022 (Windows)
+- Maya 2020 (Windows)
 
 
 ## Usage
@@ -58,18 +61,27 @@ This section is for developers who want to contribute to the project or build it
 
 ### Prerequisites
 
-* **CMake:** Used for build automation. You can download and install CMake from [here](https://cmake.org/download/).
-* **Embree:** A high-performance ray tracing kernel library. You can download and install Embree from [here](https://github.com/embree/embree/releases).
-* **GLM:** A header-only C++ mathematics library for graphics software. You can download and install GLM from [here](https://github.com/g-truc/glm/releases).
-* **Autodesk Maya SDK:** Make sure you have the SDK installed for the version of Maya you are developing for from [here](https://aps.autodesk.com/developer/overview/maya)
+* **Visual Studio 2022 (x64)**
+* **CMake:** Used for build automation. Download from [cmake.org](https://cmake.org/download/).
+* **Embree 4.x:** High-performance ray tracing / BVH library. Download from [RenderKit/embree](https://github.com/RenderKit/embree/releases) and extract to `lib/embree`.
+* **GLM:** Header-only C++ mathematics library. Download from [g-truc/glm](https://github.com/g-truc/glm/releases) and extract to `lib/glm`.
+* **Autodesk Maya Devkit / SDK:** Install Maya or the Devkit for your target version from [Autodesk Platform Services](https://aps.autodesk.com/developer/overview/maya-api).
 
 
 ### Build Steps
 
 1. **Clone the Repository:** Clone this repository to your local machine.
-2. **Navigate to Project Directory:** Use your terminal to navigate to the project directory.
-3. **Edit `build.bat`:** Edit the `build.bat` script to match your specific environment setup. Make sure to adjust the settings to match the location of your Autodesk Maya SDK and other necessary configurations.
-4. **Run `build.bat`:** Run the `build.bat` script to create a build directory, configure the project with CMake, and build the project. 
+2. **Place Dependencies:** Put Embree 4.x under `lib/embree` and GLM under `lib/glm`.
+3. **Configure Target Version:** Edit `MAYA_VERSION` in `build.bat` (or use `buildAll.bat` to build all supported Maya versions and package `modules/MayaIntersectionMarker.zip`).
+4. **Run the Build Script:** Execute `build.bat` or `buildAll.bat` to configure with CMake, build in Release mode, and install to `modules/`.
+
+### Running Unit Tests (without Maya SDK)
+
+```sh
+cmake -S tests -B build-tests -DCMAKE_BUILD_TYPE=Release -DGLM_DIR=lib/glm
+cmake --build build-tests --config Release --parallel
+ctest --test-dir build-tests -C Release --output-on-failure
+```
 
 ### Troubleshooting
 
@@ -79,6 +91,9 @@ If you encounter any issues while building the project, please open an issue in 
 
 Make sure that your system's environment variables are set up correctly for both CMake and Embree. Proper paths should be included in your system's PATH variable.
 
+
+## Changelog
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 MIT
@@ -110,7 +125,7 @@ Maya Intersection Markerは、アニメーション中のメッシュの交差�
 ## インストール
 Maya Intersection Markerプラグインをインストールする手順は以下の通りです：
 
-1. ZIPファイルの **ダウンロード**: このリポジトリの[Releases](https://github.com/yamahigashi/MayaIntersectionMarker/releases)ページに移動し、最新の[ZIP file](https://github.com/yamahigashi/MayaIntersectionMarker/releases/download/1.0.0/MayaIntersectionMarker.zip)をダウンロードします。
+1. ZIPファイルの **ダウンロード**: このリポジトリの [Releases](https://github.com/yamahigashi/MayaIntersectionMarker/releases) ページに移動し、最新の [ZIP file](https://github.com/yamahigashi/MayaIntersectionMarker/releases/latest/download/MayaIntersectionMarker.zip) をダウンロードします。
 2. ZIPファイルの**展開**: ダウンロードしたZIPファイルの内容を展開します。
 3. Maya**モジュールフォルダへの移動**: 展開したファイルを*Mayaのモジュールフォルダ*に移動します。通常、このフォルダは `%USERPROFILE%\Documents\maya\modules` (マイドキュメントのなかの maya フォルダ内)にあります。もし `modules` フォルダが存在しない場合、新規作成してください。
 <img src="https://raw.githubusercontent.com/yamahigashi/MayaIntersectionMarker/doc/doc/Install3.png" width="660">
@@ -121,10 +136,13 @@ Maya Intersection Markerプラグインをインストールする手順は以�
 
 
 ## サポート環境
-- Maya 2024 windows
-- Maya 2023 windows
-- Maya 2022 windows
-- Maya 2020 windows
+- Maya 2027 (Windows)
+- Maya 2026 (Windows)
+- Maya 2025 (Windows)
+- Maya 2024 (Windows)
+- Maya 2023 (Windows)
+- Maya 2022 (Windows)
+- Maya 2020 (Windows)
 
 他の環境での動作が必要なばあい、ビルド手順を参照しビルドを行ってください。
 
@@ -145,15 +163,19 @@ Maya Intersection Markerプラグインの使用は簡単です：
 
 ### 事前に必要なもの
 
-* CMake: ビルド自動化に使用します。CMakeはここからダウンロードしてインストールできます。
-* Embree: 高性能なレイトレーシングカーネルライブラリです。Embreeはここからダウンロードしてインストールできます。
-* GLM: グラフィックソフトウェア向けのヘッダーオンリーのC++数学ライブラリです。GLMはここからダウンロードしてインストールできます。
-* Autodesk Maya SDK: 開発対象のMayaバージョンのSDKをここからインストールしてください。
+* **Visual Studio 2022 (x64)**
+* **CMake:** ビルド自動化に使用します。[cmake.org](https://cmake.org/download/) からインストールします。
+* **Embree 4.x:** 高性能な BVH / レイトレーシングライブラリです。[RenderKit/embree](https://github.com/RenderKit/embree/releases) からダウンロードし、`lib/embree` に配置します。
+* **GLM:** ヘッダーオンリーの C++ 数学ライブラリです。[g-truc/glm](https://github.com/g-truc/glm/releases) からダウンロードし、`lib/glm` に配置します。
+* **Autodesk Maya Devkit / SDK:** 対象バージョンの Maya 本体または Devkit を [Autodesk Platform Services](https://aps.autodesk.com/developer/overview/maya-api) から入手します。
 
 
 ### ビルド手順
 
-1. リポジトリのクローン: このリポジトリをローカルマシンにクローンします。
-2. プロジェクトディレクトリへの移動: ターミナルを使用してプロジェクトディレクトリに移動します。
-3. build.batの編集: build.batスクリプトを編集して、特定の環境設定に合わせます。Autodesk Maya SDKの場所やその他の必要な設定を調整してください。
-4. build.batの実行: build.batスクリプトを実行してビルドディレクトリを作成し、CMakeでプロジェクトを構成し、プロジェクトをビルドします。
+1. **リポジトリのクローン:** このリポジトリをローカルにクローンします。
+2. **依存ライブラリの配置:** Embree 4.x を `lib/embree`、GLM を `lib/glm` に配置します。
+3. **対象バージョンの設定:** 単一バージョンをビルドする場合は `build.bat` の `MAYA_VERSION` を編集します。全対応バージョンをまとめてビルド・パッケージ化する場合は `buildAll.bat` を使用します。
+4. **ビルドスクリプトの実行:** `build.bat` または `buildAll.bat` を実行すると、CMake による構成・Release ビルド・`modules/` への配置まで実行されます。
+
+### 変更履歴
+[CHANGELOG.md](CHANGELOG.md) を参照してください。
