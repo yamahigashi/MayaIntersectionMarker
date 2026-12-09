@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.5)
 project(MayaIntersectionMarker VERSION 1.2.0)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 add_definitions(-DPROJECT_VERSION="${PROJECT_VERSION}")
 
 set(CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
@@ -36,4 +39,17 @@ foreach(dir ${dirs})
 endforeach()
 
 MAYA_PLUGIN(${PROJECT_NAME})
-install(TARGETS ${PROJECT_NAME} ${MAYA_TARGET_TYPE} DESTINATION ${MODULE_NAME}/plug-ins/win64/${MAYA_VERSION})
+
+if(WIN32)
+    set(MAYA_PLATFORM "win64")
+elseif(APPLE)
+    set(MAYA_PLATFORM "mac")
+else()
+    set(MAYA_PLATFORM "linux")
+    set_target_properties(${PROJECT_NAME} PROPERTIES
+        BUILD_RPATH "$ORIGIN/../../../shared/linux"
+        INSTALL_RPATH "$ORIGIN/../../../shared/linux"
+    )
+endif()
+
+install(TARGETS ${PROJECT_NAME} ${MAYA_TARGET_TYPE} DESTINATION ${MODULE_NAME}/plug-ins/${MAYA_PLATFORM}/${MAYA_VERSION})

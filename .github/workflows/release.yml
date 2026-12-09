@@ -11,12 +11,17 @@ permissions:
 
 env:
   EMBREE_VERSION: "4.3.3"
-  EMBREE_URL: "https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x64.windows.zip"
+  EMBREE_WIN_URL: "https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x64.windows.zip"
+  EMBREE_LINUX_URL: "https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x86_64.linux.tar.gz"
   GLM_VERSION: "1.0.1"
 
 jobs:
   unit-tests:
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,7 +38,7 @@ jobs:
           cmake --build build-tests --config Release --parallel
           ctest --test-dir build-tests -C Release --output-on-failure
 
-  build-maya:
+  build-maya-win:
     needs: unit-tests
     runs-on: windows-2022
     strategy:
@@ -66,14 +71,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Cache Maya ${{ matrix.maya }} Devkit (include & lib)
+      - name: Cache Maya ${{ matrix.maya }} Windows Devkit (include & lib)
         id: cache-devkit
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: deps/maya/Maya${{ matrix.maya }}
           key: maya-devkit-win64-${{ matrix.devkit_key }}
 
-      - name: Download and extract Maya ${{ matrix.maya }} Devkit (include & lib only)
+      - name: Download and extract Maya ${{ matrix.maya }} Windows Devkit
         if: steps.cache-devkit.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
@@ -97,21 +102,21 @@ jobs:
           Remove-Item -Force $zipPath
           Remove-Item -Recurse -Force $tmpDir
 
-      - name: Cache Embree ${{ env.EMBREE_VERSION }}
+      - name: Cache Embree ${{ env.EMBREE_VERSION }} (Windows)
         id: cache-embree
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: deps/embree
           key: embree-win64-${{ env.EMBREE_VERSION }}
 
-      - name: Download Embree ${{ env.EMBREE_VERSION }}
+      - name: Download Embree ${{ env.EMBREE_VERSION }} (Windows)
         if: steps.cache-embree.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $zipPath = "$env:RUNNER_TEMP\embree.zip"
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\deps\embree" | Out-Null
-          curl.exe -fSL --retry 3 --retry-delay 5 "$env:EMBREE_URL" -o $zipPath
+          curl.exe -fSL --retry 3 --retry-delay 5 "$env:EMBREE_WIN_URL" -o $zipPath
           7z x $zipPath "-o$env:GITHUB_WORKSPACE\deps\embree" -y | Out-Null
           Remove-Item -Force $zipPath
 
@@ -120,7 +125,7 @@ jobs:
         run: |
           git clone --depth 1 --branch "${GLM_VERSION}" https://github.com/g-truc/glm.git "${GITHUB_WORKSPACE}/deps/glm"
 
-      - name: Configure and build Maya ${{ matrix.maya }} plugin
+      - name: Configure and build Maya ${{ matrix.maya }} plugin (Windows)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -138,112 +143,231 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$ws\stage"
           cmake --build "$ws\build\${{ matrix.maya }}" --config Release --target INSTALL --parallel
 
-      - name: Upload Maya ${{ matrix.maya }} plugin artifact
+      - name: Upload Maya ${{ matrix.maya }} Windows plugin artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mll-${{ matrix.maya }}
+          name: win64-mll-${{ matrix.maya }}
           path: stage/MayaIntersectionMarker/plug-ins/win64/${{ matrix.maya }}/MayaIntersectionMarker.mll
           if-no-files-found: error
 
-  package-and-release:
-    needs: build-maya
-    runs-on: windows-2022
+  build-maya-linux:
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    container:
+      image: rockylinux:8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - maya: "2020"
+            devkit_key: "2020.4"
+            cxx11_abi: "0"
+            devkit_url: "https://autodesk-adn-transfer.s3-us-west-2.amazonaws.com/ADN+Extranet/M%26E/Maya/devkit+2020/Autodesk_Maya_2020_4_Update_DEVKIT_Linux.tgz"
+          - maya: "2022"
+            devkit_key: "2022.5"
+            cxx11_abi: "0"
+            devkit_url: "https://autodesk-adn-transfer.s3-us-west-2.amazonaws.com/ADN+Extranet/M%26E/Maya/devkit+2022/Autodesk_Maya_2022_5_Update_DEVKIT_Linux.tgz"
+          - maya: "2023"
+            devkit_key: "2023.3"
+            cxx11_abi: "0"
+            devkit_url: "https://autodesk-adn-transfer.s3-us-west-2.amazonaws.com/ADN+Extranet/M%26E/Maya/devkit+2023/Autodesk_Maya_2023_3_Update_DEVKIT_Linux.tgz"
+          - maya: "2024"
+            devkit_key: "2024.2"
+            cxx11_abi: "1"
+            devkit_url: "https://autodesk-adn-transfer.s3-us-west-2.amazonaws.com/ADN+Extranet/M%26E/Maya/devkit+2024/Autodesk_Maya_2024_2_Update_DEVKIT_Linux.tgz"
+          - maya: "2025"
+            devkit_key: "2025.3"
+            cxx11_abi: "1"
+            devkit_url: "https://autodesk-adn-transfer.s3-us-west-2.amazonaws.com/ADN+Extranet/M%26E/Maya/devkit+2025/Autodesk_Maya_2025_3_Update_DEVKIT_Linux.tgz"
+          - maya: "2026"
+            devkit_key: "2026.3"
+            cxx11_abi: "1"
+            devkit_url: "https://autodesk-adn-transfer.s3-us-west-2.amazonaws.com/ADN+Extranet/M%26E/Maya/devkit+2026/Autodesk_Maya_2026_3_Update_DEVKIT_Linux.tgz"
+          - maya: "2027"
+            devkit_key: "2027.3"
+            cxx11_abi: "1"
+            devkit_url: "https://autodesk-adn-transfer.s3-us-west-2.amazonaws.com/ADN+Extranet/M%26E/Maya/devkit+2027/Autodesk_Maya_2027_3_Update_DEVKIT_Linux.tgz"
+
     steps:
+      - name: Install build toolchain (Rocky Linux 8 / gcc-toolset-11)
+        run: |
+          dnf install -y gcc-toolset-11 cmake make git tar gzip curl findutils
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download all plugin artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Cache Maya ${{ matrix.maya }} Linux Devkit (include & lib)
+        id: cache-devkit
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          pattern: mll-*
-          path: downloaded-mlls
+          path: deps/maya/Maya${{ matrix.maya }}
+          key: maya-devkit-linux-${{ matrix.devkit_key }}
 
-      - name: Restore Embree ${{ env.EMBREE_VERSION }} cache
+      - name: Download and extract Maya ${{ matrix.maya }} Linux Devkit
+        if: steps.cache-devkit.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tgz="${RUNNER_TEMP}/maya_${{ matrix.maya }}_devkit.tgz"
+          tmp="${RUNNER_TEMP}/maya_${{ matrix.maya }}_extract"
+          dst="${GITHUB_WORKSPACE}/deps/maya/Maya${{ matrix.maya }}"
+          mkdir -p "$tmp" "$dst"
+
+          curl -fSL --retry 3 --retry-delay 5 "${{ matrix.devkit_url }}" -o "$tgz"
+          tar -xzf "$tgz" -C "$tmp" --wildcards '*include/*' '*lib/*' 2>/dev/null || tar -xzf "$tgz" -C "$tmp"
+
+          mfn_h="$(find "$tmp" -type f -name 'MFn.h' | head -n 1)"
+          openmaya_so="$(find "$tmp" \( -type f -o -type l \) -name 'libOpenMaya.so' | head -n 1)"
+          if [ -z "$mfn_h" ] || [ -z "$openmaya_so" ]; then
+            echo "Failed to locate Maya include/lib directories inside Linux devkit archive." >&2
+            exit 1
+          fi
+
+          inc_src="$(dirname "$(dirname "$mfn_h")")"
+          lib_src="$(dirname "$openmaya_so")"
+          cp -a "$inc_src" "$dst/include"
+          cp -a "$lib_src" "$dst/lib"
+          rm -rf "$tgz" "$tmp"
+
+      - name: Cache Embree ${{ env.EMBREE_VERSION }} (Linux)
         id: cache-embree
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: deps/embree
+          key: embree-linux-${{ env.EMBREE_VERSION }}
+
+      - name: Download Embree ${{ env.EMBREE_VERSION }} (Linux)
+        if: steps.cache-embree.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/deps/embree"
+          curl -fSL --retry 3 --retry-delay 5 "${EMBREE_LINUX_URL}" | tar -xz -C "${GITHUB_WORKSPACE}/deps/embree"
+
+      - name: Fetch GLM ${{ env.GLM_VERSION }}
+        run: |
+          git clone --depth 1 --branch "${GLM_VERSION}" https://github.com/g-truc/glm.git "${GITHUB_WORKSPACE}/deps/glm"
+
+      - name: Configure and build Maya ${{ matrix.maya }} plugin (Linux)
+        run: |
+          set -euo pipefail
+          source /opt/rh/gcc-toolset-11/enable
+          ws="${GITHUB_WORKSPACE}"
+          embree_cfg="$(find "$ws/deps/embree" -name 'embree-config.cmake' | head -n 1)"
+          if [ -z "$embree_cfg" ]; then
+            echo "embree-config.cmake not found under deps/embree" >&2
+            exit 1
+          fi
+          embree_dir="$(dirname "$embree_cfg")"
+          cmake -S "$ws" -B "$ws/build/${{ matrix.maya }}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-D_GLIBCXX_USE_CXX11_ABI=${{ matrix.cxx11_abi }}" \
+            -DGLM_DIR="$ws/deps/glm" \
+            -Dembree_DIR="$embree_dir" \
+            -DMAYA_VERSION=${{ matrix.maya }} \
+            -DMAYA_INSTALL_BASE_PATH="$ws/deps/maya" \
+            -DCMAKE_INSTALL_PREFIX="$ws/stage"
+          cmake --build "$ws/build/${{ matrix.maya }}" --target install --parallel
+
+      - name: Upload Maya ${{ matrix.maya }} Linux plugin artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-so-${{ matrix.maya }}
+          path: stage/MayaIntersectionMarker/plug-ins/linux/${{ matrix.maya }}/MayaIntersectionMarker.so
+          if-no-files-found: error
+
+  package-and-release:
+    needs: [build-maya-win, build-maya-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download all Windows and Linux plugin artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: downloaded-plugins
+
+      - name: Restore Embree ${{ env.EMBREE_VERSION }} (Windows) cache
+        id: cache-embree-win
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: deps/embree-win
           key: embree-win64-${{ env.EMBREE_VERSION }}
 
-      - name: Download Embree ${{ env.EMBREE_VERSION }} (fallback)
-        if: steps.cache-embree.outputs.cache-hit != 'true'
-        shell: pwsh
+      - name: Download Embree ${{ env.EMBREE_VERSION }} (Windows fallback)
+        if: steps.cache-embree-win.outputs.cache-hit != 'true'
         run: |
-          $ErrorActionPreference = "Stop"
-          $zipPath = "$env:RUNNER_TEMP\embree.zip"
-          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\deps\embree" | Out-Null
-          curl.exe -fSL --retry 3 --retry-delay 5 "$env:EMBREE_URL" -o $zipPath
-          7z x $zipPath "-o$env:GITHUB_WORKSPACE\deps\embree" -y | Out-Null
-          Remove-Item -Force $zipPath
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/deps/embree-win"
+          curl -fSL --retry 3 --retry-delay 5 "${EMBREE_WIN_URL}" -o "${RUNNER_TEMP}/embree-win.zip"
+          unzip -q "${RUNNER_TEMP}/embree-win.zip" -d "${GITHUB_WORKSPACE}/deps/embree-win"
+          rm -f "${RUNNER_TEMP}/embree-win.zip"
 
-      - name: Assemble module zip
-        shell: pwsh
+      - name: Restore Embree ${{ env.EMBREE_VERSION }} (Linux) cache
+        id: cache-embree-linux
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: deps/embree-linux
+          key: embree-linux-${{ env.EMBREE_VERSION }}
+
+      - name: Download Embree ${{ env.EMBREE_VERSION }} (Linux fallback)
+        if: steps.cache-embree-linux.outputs.cache-hit != 'true'
         run: |
-          $ErrorActionPreference = "Stop"
-          $ws = $env:GITHUB_WORKSPACE
-          $modRoot = "$ws\dist\MayaIntersectionMarker"
-          New-Item -ItemType Directory -Force -Path "$modRoot\scripts", "$modRoot\shared\win64" | Out-Null
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/deps/embree-linux"
+          curl -fSL --retry 3 --retry-delay 5 "${EMBREE_LINUX_URL}" | tar -xz -C "${GITHUB_WORKSPACE}/deps/embree-linux"
 
-          foreach ($ver in @("2020", "2022", "2023", "2024", "2025", "2026", "2027")) {
-            $dst = "$modRoot\plug-ins\win64\$ver"
-            New-Item -ItemType Directory -Force -Path $dst | Out-Null
-            Copy-Item -Force "$ws\downloaded-mlls\mll-$ver\MayaIntersectionMarker.mll" "$dst\MayaIntersectionMarker.mll"
-          }
+      - name: Assemble cross-platform module zip (Windows + Linux)
+        run: |
+          set -euo pipefail
+          ws="${GITHUB_WORKSPACE}"
+          mod_root="${ws}/dist/MayaIntersectionMarker"
+          mkdir -p "$mod_root/scripts" "$mod_root/shared/win64" "$mod_root/shared/linux"
 
-          Copy-Item -Force "$ws\MayaIntersectionMarker.mod" "$ws\dist\MayaIntersectionMarker.mod"
-          Copy-Item -Force "$ws\scripts\*.mel" "$modRoot\scripts\"
-          Copy-Item -Force "$ws\scripts\*.py" "$modRoot\scripts\"
-          Copy-Item -Force "$ws\NOTICE.md" "$modRoot\NOTICE.md"
+          for ver in 2020 2022 2023 2024 2025 2026 2027; do
+            mkdir -p "$mod_root/plug-ins/win64/$ver" "$mod_root/plug-ins/linux/$ver"
+            cp -f "$ws/downloaded-plugins/win64-mll-$ver/MayaIntersectionMarker.mll" "$mod_root/plug-ins/win64/$ver/"
+            cp -f "$ws/downloaded-plugins/linux-so-$ver/MayaIntersectionMarker.so" "$mod_root/plug-ins/linux/$ver/"
+          done
 
-          $embreeDll = (Get-ChildItem -Path "$ws\deps\embree" -Recurse -Filter "embree4.dll" | Select-Object -First 1).FullName
-          $tbbDll    = (Get-ChildItem -Path "$ws\deps\embree" -Recurse -Filter "tbb12.dll" | Select-Object -First 1).FullName
-          Copy-Item -Force $embreeDll "$modRoot\shared\win64\embree4.dll"
-          Copy-Item -Force $tbbDll "$modRoot\shared\win64\tbb12.dll"
+          cp -f "$ws/MayaIntersectionMarker.mod" "$ws/dist/MayaIntersectionMarker.mod"
+          cp -f "$ws/scripts/"*.mel "$mod_root/scripts/"
+          cp -f "$ws/scripts/"*.py "$mod_root/scripts/"
+          cp -f "$ws/NOTICE.md" "$mod_root/NOTICE.md"
 
-          Compress-Archive -Force `
-            -LiteralPath "$ws\dist\MayaIntersectionMarker", "$ws\dist\MayaIntersectionMarker.mod" `
-            -DestinationPath "$ws\dist\MayaIntersectionMarker.zip"
+          cp -f "$(find "$ws/deps/embree-win" -name 'embree4.dll' | head -n 1)" "$mod_root/shared/win64/"
+          cp -f "$(find "$ws/deps/embree-win" -name 'tbb12.dll' | head -n 1)" "$mod_root/shared/win64/"
+
+          find "$ws/deps/embree-linux" \( -type f -o -type l \) \( -name 'libembree4.so*' -o -name 'libtbb.so*' -o -name 'libtbbmalloc.so*' \) -exec cp -a {} "$mod_root/shared/linux/" \;
+
+          (cd "$ws/dist" && zip -ry MayaIntersectionMarker.zip MayaIntersectionMarker MayaIntersectionMarker.mod)
 
       - name: Upload release zip artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: MayaIntersectionMarker-win64
+          name: MayaIntersectionMarker
           path: dist/MayaIntersectionMarker.zip
           if-no-files-found: error
 
       - name: Extract release notes from CHANGELOG.md
         if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          $ver = "${{ github.ref_name }}".TrimStart("v")
-          $lines = Get-Content -Path "$env:GITHUB_WORKSPACE\CHANGELOG.md"
-          $capturing = $false
-          $out = @()
-          foreach ($line in $lines) {
-            if ($line -match "^## \[$([regex]::Escape($ver))\]") {
-              $capturing = $true
-              continue
-            }
-            if ($capturing -and $line -match "^## \[") {
-              break
-            }
-            if ($capturing) {
-              $out += $line
-            }
-          }
-          if ($out.Count -eq 0) {
-            $out = @("Release ${{ github.ref_name }}")
-          }
-          Set-Content -Path "$env:RUNNER_TEMP\release_notes.md" -Value ($out -join "`n") -Encoding UTF8
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v v="$ver" '
+            $0 ~ "^## \\[" v "\\]" { capture=1; next }
+            capture && /^## \[/ { exit }
+            capture { print }
+          ' CHANGELOG.md > "${RUNNER_TEMP}/release_notes.md"
+          if [ ! -s "${RUNNER_TEMP}/release_notes.md" ]; then
+            echo "Release ${GITHUB_REF_NAME}" > "${RUNNER_TEMP}/release_notes.md"
+          fi
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          gh release create "${{ github.ref_name }}" "$env:GITHUB_WORKSPACE\dist\MayaIntersectionMarker.zip" `
-            --title "${{ github.ref_name }}" `
-            --notes-file "$env:RUNNER_TEMP\release_notes.md"
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" "${GITHUB_WORKSPACE}/dist/MayaIntersectionMarker.zip" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file "${RUNNER_TEMP}/release_notes.md"

@@ -34,13 +34,13 @@ Note: `%USERPROFILE%` is an environment variable that corresponds to the current
 Additionally, the Maya modules folder can be any location that has been configured in the `MAYA_MODULE_PATH` environment variable. Ensure that this environment variable is properly set if you wish to use a custom location for your Maya modules.
 
 ## Compatibility
-- Maya 2027 (Windows)
-- Maya 2026 (Windows)
-- Maya 2025 (Windows)
-- Maya 2024 (Windows)
-- Maya 2023 (Windows)
-- Maya 2022 (Windows)
-- Maya 2020 (Windows)
+- Maya 2027 (Windows / Linux)
+- Maya 2026 (Windows / Linux)
+- Maya 2025 (Windows / Linux)
+- Maya 2024 (Windows / Linux)
+- Maya 2023 (Windows / Linux)
+- Maya 2022 (Windows / Linux)
+- Maya 2020 (Windows / Linux)
 
 
 ## Usage
@@ -136,13 +136,13 @@ Maya Intersection Markerプラグインをインストールする手順は以�
 
 
 ## サポート環境
-- Maya 2027 (Windows)
-- Maya 2026 (Windows)
-- Maya 2025 (Windows)
-- Maya 2024 (Windows)
-- Maya 2023 (Windows)
-- Maya 2022 (Windows)
-- Maya 2020 (Windows)
+- Maya 2027 (Windows / Linux)
+- Maya 2026 (Windows / Linux)
+- Maya 2025 (Windows / Linux)
+- Maya 2024 (Windows / Linux)
+- Maya 2023 (Windows / Linux)
+- Maya 2022 (Windows / Linux)
+- Maya 2020 (Windows / Linux)
 
 他の環境での動作が必要なばあい、ビルド手順を参照しビルドを行ってください。
 

@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.2.0] - 2026-12-10
 
 ### Added
-- Support for Maya 2026 and Maya 2027 in module definition (`MayaIntersectionMarker.mod`) and build scripts (`build.bat`, `buildAll.bat`).
+- Support for Maya 2026 and Maya 2027 (Windows and Linux) in module definition (`MayaIntersectionMarker.mod`), build scripts, and GitHub Actions release CI (Maya 2020–2027).
 - `KDTreeKernel::intersectKernelKernel` implementation (previously an empty stub).
 
 ### Changed
