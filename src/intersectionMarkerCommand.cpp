@@ -2,8 +2,6 @@
     Copyright (c) 2023 Takayoshi Matsumoto
     You may use, distribute, or modify this code under the terms of the MIT license.
 */
-#pragma once
-
 #include "intersectionMarkerNode.h"
 #include "intersectionMarkerCommand.h"
 
@@ -53,6 +51,45 @@ MSyntax IntersectionMarkerCommand::getSyntax()
 }
 
 
+namespace {
+
+bool resolveNonIntermediateMeshShape(MDagPath& path)
+{
+    if (path.node().hasFn(MFn::kMesh))
+    {
+        MFnDagNode dagFn(path);
+        return !dagFn.isIntermediateObject();
+    }
+
+    unsigned int numShapes = 0;
+    if (!path.numberOfShapesDirectlyBelow(numShapes) || numShapes == 0)
+    {
+        return false;
+    }
+
+    for (unsigned int i = 0; i < numShapes; ++i)
+    {
+        MDagPath shapePath = path;
+        if (!shapePath.extendToShapeDirectlyBelow(i))
+        {
+            continue;
+        }
+        if (!shapePath.node().hasFn(MFn::kMesh))
+        {
+            continue;
+        }
+        MFnDagNode dagFn(shapePath);
+        if (!dagFn.isIntermediateObject())
+        {
+            path = shapePath;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 MStatus IntersectionMarkerCommand::doIt(const MArgList& argList)
 {
     // MGlobal::displayInfo("IntersectionMarkerCommand::doIt");
@@ -68,7 +105,7 @@ MStatus IntersectionMarkerCommand::doIt(const MArgList& argList)
     status = selection.getDagPath(1, this->meshB);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
-    if (!meshA.hasFn(MFn::Type::kMesh) || !meshB.hasFn(MFn::Type::kMesh))
+    if (!resolveNonIntermediateMeshShape(this->meshA) || !resolveNonIntermediateMeshShape(this->meshB))
     {
         MGlobal::displayError("Must select a mesh.");
         return MStatus::kFailure;

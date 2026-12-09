@@ -3,9 +3,9 @@
     You may use, distribute, or modify this code under the terms of the MIT license.
 */
 
-#include "IntersectionMarkerNode.h"
-#include "IntersectionMarkerData.h"
-#include "IntersectionMarkerDrawOverride.h"
+#include "intersectionMarkerNode.h"
+#include "intersectionMarkerData.h"
+#include "intersectionMarkerDrawOverride.h"
 
 #include <omp.h>
 #include <string>

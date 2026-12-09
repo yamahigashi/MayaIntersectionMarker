@@ -5,7 +5,7 @@
 #pragma once
 
 #include "SpatialDivisionKernel.h"
-#include "IntersectionMarkerData.h"
+#include "intersectionMarkerData.h"
 
 #include <string>
 #include <vector>
@@ -56,8 +56,7 @@ public:
         const MUserData* data) override;
 
     bool hasUIDrawables() const override { return true; }
-    // virtual bool isBounded(const MDagPath& objPath, const MDagPath& cameraPath) const;
-    // virtual MBoundingBox boundingBox(const MDagPath& objPath, const MDagPath& cameraPath) const;
+    virtual bool isBounded(const MDagPath& objPath, const MDagPath& cameraPath) const override { return false; }
 
 public:
     MObject     fNode;

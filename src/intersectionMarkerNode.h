@@ -5,7 +5,7 @@
 #pragma once
 
 #include "SpatialDivisionKernel.h"
-#include "IntersectionMarkerData.h"
+#include "intersectionMarkerData.h"
 
 #include <string>
 #include <vector>
