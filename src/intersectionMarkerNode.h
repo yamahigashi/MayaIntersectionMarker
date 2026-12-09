@@ -151,6 +151,8 @@ public:
 using CacheType = LRUCache<CacheKeyType, CacheResultType, CacheKeyHash>;
 
 
+class EmbreeKernel;
+
 class IntersectionMarkerNode : public MPxLocatorNode
 {
 public:
@@ -218,6 +220,8 @@ public:
     std::unordered_set<int> intersectedFaceIdsB;
 
 private:
+    std::unique_ptr<EmbreeKernel> embreeA_;
+    std::unique_ptr<EmbreeKernel> embreeB_;
     short               lastKernelType_ = -1;
     short               lastCollisionMode_ = -1;
     bool                hasComputed_ = false;

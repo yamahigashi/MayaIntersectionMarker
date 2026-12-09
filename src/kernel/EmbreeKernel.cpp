@@ -1,71 +1,34 @@
 #include "EmbreeKernel.h"
 #include "../utility.h"
 
-#include <glm/glm.hpp>
-#include <embree4/rtcore.h>
-#include <embree4/rtcore_geometry.h>
-#include <embree4/rtcore_scene.h>
-
 #include <maya/MStatus.h>
 #include <maya/MMatrix.h>
 #include <maya/MFnMesh.h>
-#include <maya/MFnDagNode.h>
-#include <maya/MItMeshPolygon.h>
 #include <maya/MBoundingBox.h>
 #include <maya/MPoint.h>
 #include <maya/MPointArray.h>
 #include <maya/MIntArray.h>
 #include <maya/MGlobal.h>
-#include <maya/MStatus.h>
 
-#include <stack>
-#include <queue>
-#include <vector>
+#include <algorithm>
+#include <atomic>
 #include <cmath>
-#include <limits>
 #include <cstdint>
-#include <functional>
-#include <cassert>
+#include <limits>
+#include <memory>
+#include <vector>
 
+namespace {
 
-/* This function is called by the builder to signal progress and to
- * report memory consumption. */
-bool memoryMonitor(void* userPtr, ssize_t bytes, bool post) {
-    return true;
-}
-
-
-bool buildProgress (void* userPtr, double f) {
-    return true;
-}
-
-
-void splitPrimitive (const RTCBuildPrimitive* prim, unsigned int dim, float pos, RTCBounds* lprim, RTCBounds* rprim, void* userPtr)
+void errorHandler(void* /*userPtr*/, enum RTCError code, const char* str)
 {
-    assert(dim < 3);
-    assert(prim->geomID == 0);
-    lprim->lower_x = prim->lower_x;
-    lprim->lower_y = prim->lower_y;
-    lprim->lower_z = prim->lower_z;
-    lprim->upper_x = prim->upper_x;
-    lprim->upper_y = prim->upper_y;
-    lprim->upper_z = prim->upper_z;
-    *rprim = *lprim;
-    (&lprim->upper_x)[dim] = pos;
-    (&rprim->lower_x)[dim] = pos;
-}
-
-
-void errorHandler(void* userPtr, enum RTCError code, const char* str)
-{
-    printf("Embree Error: ");
     MGlobal::displayError("Embree Error: ");
     switch (code) {
         case RTC_ERROR_NONE:
-            MGlobal::displayError("No error has been recorded. str parameter is set to nullptr.\n");
+            MGlobal::displayError("No error has been recorded.\n");
             break;
         case RTC_ERROR_UNKNOWN:
-            MGlobal::displayError("An unknown error has occurred. Typically, this error will occur when an error has been generated in the Embree kernel that did not correspond to any of the other error codes.\n");
+            MGlobal::displayError("An unknown error has occurred.\n");
             break;
         case RTC_ERROR_INVALID_ARGUMENT:
             MGlobal::displayError("An invalid argument was passed.\n");
@@ -77,10 +40,13 @@ void errorHandler(void* userPtr, enum RTCError code, const char* str)
             MGlobal::displayError("There is not enough memory left to complete the operation.\n");
             break;
         case RTC_ERROR_UNSUPPORTED_CPU:
-            MGlobal::displayError("The user tried to run the library on an unsupported CPU. The CPU must support at least SSE2.\n");
+            MGlobal::displayError("The CPU must support at least SSE2.\n");
             break;
         case RTC_ERROR_CANCELLED:
             MGlobal::displayError("The operation was cancelled by the user.\n");
+            break;
+        default:
+            MGlobal::displayError("Unhandled Embree error code.\n");
             break;
     }
     if (str) {
@@ -88,7 +54,7 @@ void errorHandler(void* userPtr, enum RTCError code, const char* str)
     }
 }
 
-static inline float roundDownToFloat(double v)
+inline float roundDownToFloat(double v)
 {
     float f = static_cast<float>(v);
     if (static_cast<double>(f) > v) {
@@ -97,7 +63,7 @@ static inline float roundDownToFloat(double v)
     return f;
 }
 
-static inline float roundUpToFloat(double v)
+inline float roundUpToFloat(double v)
 {
     float f = static_cast<float>(v);
     if (static_cast<double>(f) < v) {
@@ -106,263 +72,339 @@ static inline float roundUpToFloat(double v)
     return f;
 }
 
-MStatus EmbreeKernel::build(const MObject& meshObject, const MBoundingBox& bbox, const MMatrix& offsetMatrix)
+struct CollideContext {
+    const EmbreeKernel* kernelA;
+    const EmbreeKernel* kernelB;
+    std::atomic<uint8_t>* hitA;
+    std::atomic<uint8_t>* hitB;
+};
+
+} // namespace
+
+EmbreeKernel::~EmbreeKernel()
+{
+    releaseScene();
+    if (device_) {
+        rtcReleaseDevice(device_);
+        device_ = nullptr;
+    }
+}
+
+void EmbreeKernel::releaseScene()
+{
+    if (geom_) {
+        rtcReleaseGeometry(geom_);
+        geom_ = nullptr;
+    }
+    if (scene_) {
+        rtcReleaseScene(scene_);
+        scene_ = nullptr;
+    }
+    geomID_ = RTC_INVALID_GEOMETRY_ID;
+}
+
+void EmbreeKernel::boundsFunc(const struct RTCBoundsFunctionArguments* args)
+{
+    const EmbreeKernel* self = static_cast<const EmbreeKernel*>(args->geometryUserPtr);
+    const size_t base = static_cast<size_t>(args->primID) * 3;
+    const glm::dvec3& v0 = self->worldVertices_[self->triIndices_[base + 0]];
+    const glm::dvec3& v1 = self->worldVertices_[self->triIndices_[base + 1]];
+    const glm::dvec3& v2 = self->worldVertices_[self->triIndices_[base + 2]];
+
+    const double minX = (std::min)({ v0.x, v1.x, v2.x });
+    const double minY = (std::min)({ v0.y, v1.y, v2.y });
+    const double minZ = (std::min)({ v0.z, v1.z, v2.z });
+    const double maxX = (std::max)({ v0.x, v1.x, v2.x });
+    const double maxY = (std::max)({ v0.y, v1.y, v2.y });
+    const double maxZ = (std::max)({ v0.z, v1.z, v2.z });
+
+    RTCBounds* b = args->bounds_o;
+    b->lower_x = roundDownToFloat(minX);
+    b->lower_y = roundDownToFloat(minY);
+    b->lower_z = roundDownToFloat(minZ);
+    b->upper_x = roundUpToFloat(maxX);
+    b->upper_y = roundUpToFloat(maxY);
+    b->upper_z = roundUpToFloat(maxZ);
+}
+
+void EmbreeKernel::collideCallback(void* userPtr, struct RTCCollision* collisions, unsigned int num_collisions)
+{
+    CollideContext* ctx = static_cast<CollideContext*>(userPtr);
+    const EmbreeKernel* kA = ctx->kernelA;
+    const EmbreeKernel* kB = ctx->kernelB;
+    std::atomic<uint8_t>* hitA = ctx->hitA;
+    std::atomic<uint8_t>* hitB = ctx->hitB;
+
+    for (unsigned int i = 0; i < num_collisions; ++i) {
+        const unsigned int pA = collisions[i].primID0;
+        const unsigned int pB = collisions[i].primID1;
+        const int faceA = kA->triToFaceId_[pA];
+        const int faceB = kB->triToFaceId_[pB];
+
+        if (hitA[faceA].load(std::memory_order_relaxed) &&
+            hitB[faceB].load(std::memory_order_relaxed)) {
+            continue;
+        }
+
+        const size_t baseA = static_cast<size_t>(pA) * 3;
+        const size_t baseB = static_cast<size_t>(pB) * 3;
+        const glm::dvec3& a0 = kA->worldVertices_[kA->triIndices_[baseA + 0]];
+        const glm::dvec3& a1 = kA->worldVertices_[kA->triIndices_[baseA + 1]];
+        const glm::dvec3& a2 = kA->worldVertices_[kA->triIndices_[baseA + 2]];
+        const glm::dvec3& b0 = kB->worldVertices_[kB->triIndices_[baseB + 0]];
+        const glm::dvec3& b1 = kB->worldVertices_[kB->triIndices_[baseB + 1]];
+        const glm::dvec3& b2 = kB->worldVertices_[kB->triIndices_[baseB + 2]];
+
+        if (intersectTriangleTriangle(a0, a1, a2, b0, b1, b2)) {
+            hitA[faceA].store(1, std::memory_order_relaxed);
+            hitB[faceB].store(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+MStatus EmbreeKernel::update(const MObject& meshObject, const MMatrix& offsetMatrix)
 {
     MStatus status;
+    MFnMesh meshFn(meshObject, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
 
-    if (this->bvh) {
-        rtcReleaseBVH(this->bvh);
-        this->bvh = nullptr;
-    }
-    if (this->device) {
-        rtcReleaseDevice(this->device);
-        this->device = nullptr;
-    }
-    this->root = nullptr;
+    const int curNumVerts = meshFn.numVertices(&status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    const int curNumPolys = meshFn.numPolygons();
+    const int curNumFaceVerts = meshFn.numFaceVertices();
 
-    this->device = rtcNewDevice(nullptr);
-    if(!this->device)
-    {
-        MGlobal::displayError("Failed to create Embree device");
-        return MStatus::kFailure;
-    }
-
-    rtcSetDeviceErrorFunction(this->device, errorHandler, nullptr);
-
-    this->bvh = rtcNewBVH(this->device);
-    if (!this->bvh) {
-        MGlobal::displayError("Failed to create Embree BVH");
-        return MStatus::kFailure;
+    if (!device_) {
+        device_ = rtcNewDevice(nullptr);
+        if (!device_) {
+            MGlobal::displayError("Failed to create Embree device");
+            return MStatus::kFailure;
+        }
+        rtcSetDeviceErrorFunction(device_, errorHandler, nullptr);
     }
 
-    // store the PrimID to face id and triangle id mapping
-    this->triangles.clear();
+    const bool topologyChanged =
+        (scene_ == nullptr) ||
+        (curNumVerts != numVertices_) ||
+        (curNumPolys != numPolygons_) ||
+        (curNumFaceVerts != numFaceVertices_);
 
-    // collect all triangles
-    std::vector<RTCBuildPrimitive> primitives;
-    MItMeshPolygon itPoly(meshObject);
-    int primId = 0;
-    for(; !itPoly.isDone(); itPoly.next()) {
+    if (topologyChanged) {
+        releaseScene();
+        triIndices_.clear();
+        triToFaceId_.clear();
 
-        int numTriangles;
-        itPoly.numTriangles(numTriangles);
+        numVertices_ = curNumVerts;
+        numPolygons_ = curNumPolys;
+        numFaceVertices_ = curNumFaceVerts;
 
-        for (int triangleId=0; triangleId < numTriangles; ++triangleId) {
-            MPointArray points;
-            MIntArray vertexList;
-            itPoly.getTriangle(triangleId, points, vertexList, MSpace::kObject);
-            TriangleData triangle(
-                    itPoly.index(),
-                    triangleId,
-                    points[0] * offsetMatrix,
-                    points[1] * offsetMatrix,
-                    points[2] * offsetMatrix);
+        if (curNumPolys > 0 && curNumVerts > 0) {
+            MIntArray triangleCounts;
+            MIntArray triangleVertices;
+            status = meshFn.getTriangles(triangleCounts, triangleVertices);
+            CHECK_MSTATUS_AND_RETURN_IT(status);
 
-            RTCBuildPrimitive prim;
-            prim.lower_x = roundDownToFloat(triangle.bbox.min().x);
-            prim.lower_y = roundDownToFloat(triangle.bbox.min().y);
-            prim.lower_z = roundDownToFloat(triangle.bbox.min().z);
-            prim.geomID = 0;
-            prim.upper_x = roundUpToFloat(triangle.bbox.max().x);
-            prim.upper_y = roundUpToFloat(triangle.bbox.max().y);
-            prim.upper_z = roundUpToFloat(triangle.bbox.max().z);
-            prim.primID = primId;
-            primitives.push_back(prim);
+            const size_t totalTris = static_cast<size_t>(triangleVertices.length()) / 3;
+            triIndices_.resize(totalTris * 3);
+            for (size_t i = 0; i < totalTris * 3; ++i) {
+                triIndices_[i] = triangleVertices[static_cast<unsigned int>(i)];
+            }
 
-            this->triangles.push_back(triangle);
+            triToFaceId_.reserve(totalTris);
+            for (int polyIdx = 0; polyIdx < curNumPolys; ++polyIdx) {
+                const int count = triangleCounts[static_cast<unsigned int>(polyIdx)];
+                for (int t = 0; t < count; ++t) {
+                    triToFaceId_.push_back(polyIdx);
+                }
+            }
 
-            primId++;
+            scene_ = rtcNewScene(device_);
+            if (!scene_) {
+                MGlobal::displayError("Failed to create Embree scene");
+                return MStatus::kFailure;
+            }
+            rtcSetSceneFlags(scene_, RTC_SCENE_FLAG_DYNAMIC);
+            rtcSetSceneBuildQuality(scene_, RTC_BUILD_QUALITY_LOW);
+
+            if (!triToFaceId_.empty()) {
+                geom_ = rtcNewGeometry(device_, RTC_GEOMETRY_TYPE_USER);
+                if (!geom_) {
+                    MGlobal::displayError("Failed to create Embree user geometry");
+                    releaseScene();
+                    return MStatus::kFailure;
+                }
+                rtcSetGeometryBuildQuality(geom_, RTC_BUILD_QUALITY_LOW);
+                rtcSetGeometryUserPrimitiveCount(geom_, static_cast<unsigned int>(triToFaceId_.size()));
+                rtcSetGeometryUserData(geom_, this);
+                rtcSetGeometryBoundsFunction(geom_, EmbreeKernel::boundsFunc, this);
+                geomID_ = rtcAttachGeometry(scene_, geom_);
+            }
         }
     }
 
-    if (primitives.empty()) {
-        this->root = nullptr;
-        return MStatus::kSuccess;
+    // Update contiguous world-space vertex positions (both rebuild and refit frames)
+    worldVertices_.resize(static_cast<size_t>(curNumVerts));
+    if (curNumVerts > 0) {
+        const double m00 = offsetMatrix[0][0], m01 = offsetMatrix[0][1], m02 = offsetMatrix[0][2];
+        const double m10 = offsetMatrix[1][0], m11 = offsetMatrix[1][1], m12 = offsetMatrix[1][2];
+        const double m20 = offsetMatrix[2][0], m21 = offsetMatrix[2][1], m22 = offsetMatrix[2][2];
+        const double m30 = offsetMatrix[3][0], m31 = offsetMatrix[3][1], m32 = offsetMatrix[3][2];
+
+        const float* rawPts = meshFn.getRawPoints(&status);
+        if (status && rawPts) {
+            for (int i = 0; i < curNumVerts; ++i) {
+                const double x = static_cast<double>(rawPts[3 * i + 0]);
+                const double y = static_cast<double>(rawPts[3 * i + 1]);
+                const double z = static_cast<double>(rawPts[3 * i + 2]);
+                worldVertices_[static_cast<size_t>(i)] = glm::dvec3(
+                    x * m00 + y * m10 + z * m20 + m30,
+                    x * m01 + y * m11 + z * m21 + m31,
+                    x * m02 + y * m12 + z * m22 + m32
+                );
+            }
+        } else {
+            MPointArray pts;
+            status = meshFn.getPoints(pts, MSpace::kObject);
+            CHECK_MSTATUS_AND_RETURN_IT(status);
+            for (int i = 0; i < curNumVerts; ++i) {
+                const MPoint& p = pts[static_cast<unsigned int>(i)];
+                worldVertices_[static_cast<size_t>(i)] = glm::dvec3(
+                    p.x * m00 + p.y * m10 + p.z * m20 + m30,
+                    p.x * m01 + p.y * m11 + p.z * m21 + m31,
+                    p.x * m02 + p.y * m12 + p.z * m22 + m32
+                );
+            }
+        }
     }
 
-    // Build BVH
-    RTCBuildArguments arguments = rtcDefaultBuildArguments();
-    arguments.byteSize               = sizeof(arguments);
-    // arguments.buildFlags             = RTC_BUILD_FLAG_NONE;
-    arguments.buildFlags             = RTC_BUILD_FLAG_DYNAMIC;
-    arguments.buildQuality           = RTC_BUILD_QUALITY_LOW;
-    // arguments.buildQuality           = RTC_BUILD_QUALITY_MEDIUM;
-    arguments.maxBranchingFactor     = 2;
-    arguments.maxDepth               = 1024;
-    arguments.sahBlockSize           = 1;
-    arguments.minLeafSize            = 1;
-    arguments.maxLeafSize            = 8;
-    arguments.traversalCost          = 1.0f;
-    arguments.intersectionCost       = 2.0f;
-    arguments.bvh                    = this->bvh;
-    arguments.primitives             = primitives.data();
-    arguments.primitiveCount         = primitives.size();
-    arguments.primitiveArrayCapacity = primitives.capacity();
-    arguments.createNode             = InnerNode::create;
-    arguments.setNodeChildren        = InnerNode::setChildren;
-    arguments.setNodeBounds          = InnerNode::setBounds;
-    arguments.createLeaf             = LeafNode::create;
-    arguments.splitPrimitive         = splitPrimitive;
-    arguments.buildProgress          = buildProgress;
-    arguments.userPtr                = nullptr;
-    // arguments.userPtr                = userData.data();
-
-    root = (Node *)rtcBuildBVH(&arguments);
-    if (!root) {
-        MGlobal::displayError("Failed to build Embree BVH");
-        return MStatus::kFailure;
+    // Commit geometry & scene: first time builds dynamic BVH, subsequent calls refit in-place
+    if (geom_ && scene_) {
+        rtcCommitGeometry(geom_);
+        rtcCommitScene(scene_);
     }
 
     return MStatus::kSuccess;
 }
 
+MStatus EmbreeKernel::build(const MObject& meshObject, const MBoundingBox& /*bbox*/, const MMatrix& offsetMatrix)
+{
+    return update(meshObject, offsetMatrix);
+}
+
+void EmbreeKernel::collide(
+    const EmbreeKernel& other,
+    std::unordered_set<int>& outFacesA,
+    std::unordered_set<int>& outFacesB
+) const
+{
+    outFacesA.clear();
+    outFacesB.clear();
+
+    if (!scene_ || !other.scene_ || triToFaceId_.empty() || other.triToFaceId_.empty()) {
+        return;
+    }
+
+    std::unique_ptr<std::atomic<uint8_t>[]> hitA(new std::atomic<uint8_t>[static_cast<size_t>(numPolygons_)]);
+    std::unique_ptr<std::atomic<uint8_t>[]> hitB(new std::atomic<uint8_t>[static_cast<size_t>(other.numPolygons_)]);
+    for (int i = 0; i < numPolygons_; ++i) {
+        hitA[static_cast<size_t>(i)].store(0, std::memory_order_relaxed);
+    }
+    for (int i = 0; i < other.numPolygons_; ++i) {
+        hitB[static_cast<size_t>(i)].store(0, std::memory_order_relaxed);
+    }
+
+    CollideContext ctx{ this, &other, hitA.get(), hitB.get() };
+    rtcCollide(scene_, other.scene_, EmbreeKernel::collideCallback, &ctx);
+
+    for (int i = 0; i < numPolygons_; ++i) {
+        if (hitA[static_cast<size_t>(i)].load(std::memory_order_relaxed)) {
+            outFacesA.insert(i);
+        }
+    }
+    for (int i = 0; i < other.numPolygons_; ++i) {
+        if (hitB[static_cast<size_t>(i)].load(std::memory_order_relaxed)) {
+            outFacesB.insert(i);
+        }
+    }
+}
 
 std::vector<TriangleData> EmbreeKernel::intersectKernelTriangle(const TriangleData& triangleB) const
 {
     std::vector<TriangleData> intersectingA;
-    if (!root) {
+    const size_t numTris = triToFaceId_.size();
+    if (numTris == 0) {
         return intersectingA;
     }
 
-    std::stack<Node*> stack;
-    stack.push(root);
+    const glm::dvec3 b0(triangleB.vertices[0].x, triangleB.vertices[0].y, triangleB.vertices[0].z);
+    const glm::dvec3 b1(triangleB.vertices[1].x, triangleB.vertices[1].y, triangleB.vertices[1].z);
+    const glm::dvec3 b2(triangleB.vertices[2].x, triangleB.vertices[2].y, triangleB.vertices[2].z);
 
-    while (!stack.empty()) {
+    const double bMinX = triangleB.bbox.min().x;
+    const double bMinY = triangleB.bbox.min().y;
+    const double bMinZ = triangleB.bbox.min().z;
+    const double bMaxX = triangleB.bbox.max().x;
+    const double bMaxY = triangleB.bbox.max().y;
+    const double bMaxZ = triangleB.bbox.max().z;
 
-        Node* currentNode = stack.top();
-        stack.pop();
+    for (size_t i = 0; i < numTris; ++i) {
+        const size_t base = i * 3;
+        const glm::dvec3& a0 = worldVertices_[triIndices_[base + 0]];
+        const glm::dvec3& a1 = worldVertices_[triIndices_[base + 1]];
+        const glm::dvec3& a2 = worldVertices_[triIndices_[base + 2]];
 
-        bool isAInner = currentNode->branch() != nullptr;
-        bool  isALeaf = currentNode->leaf() != nullptr;
+        const double aMinX = (std::min)({ a0.x, a1.x, a2.x });
+        const double aMaxX = (std::max)({ a0.x, a1.x, a2.x });
+        if (aMaxX < bMinX || aMinX > bMaxX) continue;
 
-        if (isAInner) {
+        const double aMinY = (std::min)({ a0.y, a1.y, a2.y });
+        const double aMaxY = (std::max)({ a0.y, a1.y, a2.y });
+        if (aMaxY < bMinY || aMinY > bMaxY) continue;
 
-            MBoundingBox bboxL = currentNode->branch()->bounds[0];
-            MBoundingBox bboxR = currentNode->branch()->bounds[1];
+        const double aMinZ = (std::min)({ a0.z, a1.z, a2.z });
+        const double aMaxZ = (std::max)({ a0.z, a1.z, a2.z });
+        if (aMaxZ < bMinZ || aMinZ > bMaxZ) continue;
 
-            if (intersectBoxBox(bboxL, triangleB.bbox)) {
-                stack.push(currentNode->branch()->children[0]);
-            }
-            if (intersectBoxBox(bboxR, triangleB.bbox)) {
-                stack.push(currentNode->branch()->children[1]);
-            }
+        if (intersectTriangleTriangle(a0, a1, a2, b0, b1, b2)) {
+            intersectingA.emplace_back(
+                triToFaceId_[i],
+                static_cast<int>(i),
+                MPoint(a0.x, a0.y, a0.z),
+                MPoint(a1.x, a1.y, a1.z),
+                MPoint(a2.x, a2.y, a2.z)
+            );
         }
-
-        if (isALeaf) {
-            LeafNode* leaf = currentNode->leaf();
-            for (size_t i = 0; i < leaf->numPrims; ++i) {
-                const TriangleData& triangleA = this->triangles[leaf->ids[i]];
-                if (intersectBoxBox(triangleA.bbox, triangleB.bbox) &&
-                    intersectTriangleTriangle(triangleB, triangleA)) {
-                    intersectingA.push_back(triangleA);
-                }
-            }
-        }
-
-    };
+    }
 
     return intersectingA;
 }
 
-
-void intersectBvhNodesRecursive(
-        Node* nodeA,
-        Node* nodeB,
-        std::vector<std::pair<Node*, Node*>>& intersectedNodes
-) {
-    if (!nodeA || !nodeB) {
-        return;
-    }
-
-    bool isAInner = nodeA->branch() != nullptr;
-    bool isBInner = nodeB->branch() != nullptr;
-    bool isALeaf = nodeA->leaf() != nullptr;
-    bool isBLeaf = nodeB->leaf() != nullptr;
-
-    if (nodeA->isLeaf() && nodeB->isLeaf()) {
-        intersectedNodes.push_back({nodeA, nodeB});
-        return;
-    }
-
-    if (nodeA->isLeaf()) {  // A is leaf, B is inner
-        if (intersectBoxBox(nodeA->leaf()->bounds, nodeB->branch()->bounds[0])) {
-            intersectBvhNodesRecursive(nodeA, nodeB->branch()->children[0], intersectedNodes);
-        }
-
-        if (intersectBoxBox(nodeA->leaf()->bounds, nodeB->branch()->bounds[1])) {
-            intersectBvhNodesRecursive(nodeA, nodeB->branch()->children[1], intersectedNodes);
-        }
-        return;
-    }
-
-    if (nodeB->isLeaf()) {  // A is inner, B is leaf
-        if (intersectBoxBox(nodeB->leaf()->bounds, nodeA->branch()->bounds[0])) {
-            intersectBvhNodesRecursive(nodeA->branch()->children[0], nodeB, intersectedNodes);
-        }
-
-        if (intersectBoxBox(nodeB->leaf()->bounds, nodeA->branch()->bounds[1])) {
-            intersectBvhNodesRecursive(nodeA->branch()->children[1], nodeB, intersectedNodes);
-        }
-        return;
-    }
-
-    // Both are inner nodes
-    if (intersectBoxBox(nodeA->branch()->bounds[0], nodeB->branch()->bounds[0])) {
-        intersectBvhNodesRecursive(nodeA->branch()->children[0], nodeB->branch()->children[0], intersectedNodes);
-    }
-
-    if (intersectBoxBox(nodeA->branch()->bounds[0], nodeB->branch()->bounds[1])) {
-        intersectBvhNodesRecursive(nodeA->branch()->children[0], nodeB->branch()->children[1], intersectedNodes);
-    }
-
-    if (intersectBoxBox(nodeA->branch()->bounds[1], nodeB->branch()->bounds[0])) {
-        intersectBvhNodesRecursive(nodeA->branch()->children[1], nodeB->branch()->children[0], intersectedNodes);
-    }
-
-    if (intersectBoxBox(nodeA->branch()->bounds[1], nodeB->branch()->bounds[1])) {
-        intersectBvhNodesRecursive(nodeA->branch()->children[1], nodeB->branch()->children[1], intersectedNodes);
-    }
-}
-
-
-K2KIntersection EmbreeKernel::intersectKernelKernel(
-
-    SpatialDivisionKernel& otherKernel
-
-) const {
-    // MGlobal::displayInfo(MString("Intersecting EmbreeKernel with "));
-
+K2KIntersection EmbreeKernel::intersectKernelKernel(SpatialDivisionKernel& otherKernel) const
+{
     std::vector<TriangleData> intersectedTrianglesA;
     std::vector<TriangleData> intersectedTrianglesB;
 
     EmbreeKernel* other = dynamic_cast<EmbreeKernel*>(&otherKernel);
-    if (!other || !this->root || !other->root) {
+    if (!other || !scene_ || !other->scene_) {
         return std::make_pair(intersectedTrianglesA, intersectedTrianglesB);
     }
 
-    std::vector<std::pair<Node*, Node*>> intersectedNodes;
-    intersectBvhNodesRecursive(this->root, other->root, intersectedNodes);
+    std::unordered_set<int> facesA;
+    std::unordered_set<int> facesB;
+    collide(*other, facesA, facesB);
 
-    for (const auto& pair : intersectedNodes) {
-        Node* nodeA = pair.first;
-        Node* nodeB = pair.second;
-
-        if (nodeA->isLeaf() && nodeB->isLeaf()) {
-            LeafNode* leafA = nodeA->leaf();
-            LeafNode* leafB = nodeB->leaf();
-
-            for (size_t i = 0; i < leafA->numPrims; ++i) {
-                const TriangleData& triA = this->triangles[leafA->ids[i]];
-                for (size_t j = 0; j < leafB->numPrims; ++j) {
-                    const TriangleData& triB = other->triangles[leafB->ids[j]];
-                    if (intersectBoxBox(triA.bbox, triB.bbox) &&
-                        intersectTriangleTriangle(triA, triB)) {
-                        intersectedTrianglesA.push_back(triA);
-                        intersectedTrianglesB.push_back(triB);
-                    }
-                }
-            }
-        }
+    intersectedTrianglesA.reserve(facesA.size());
+    for (int faceId : facesA) {
+        TriangleData td;
+        td.faceIndex = faceId;
+        td.triangleIndex = 0;
+        intersectedTrianglesA.push_back(td);
+    }
+    intersectedTrianglesB.reserve(facesB.size());
+    for (int faceId : facesB) {
+        TriangleData td;
+        td.faceIndex = faceId;
+        td.triangleIndex = 0;
+        intersectedTrianglesB.push_back(td);
     }
 
     return std::make_pair(intersectedTrianglesA, intersectedTrianglesB);

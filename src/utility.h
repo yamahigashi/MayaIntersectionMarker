@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cfloat>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -137,39 +139,73 @@ public:
 
 static inline int getVertexChecksum(MObject polyObject, MMatrix& offsetMatrix)
 {
-    PolyChecksum checksum;
+    MStatus status;
+    MFnMesh meshFn(polyObject, &status);
+    if (!status) {
+        return 0;
+    }
 
-    MItMeshVertex itVertex(polyObject);
+    const int numVerts = meshFn.numVertices(&status);
+    if (!status) {
+        return 0;
+    }
+    const int numPolys = meshFn.numPolygons();
+    const int numFaceVerts = meshFn.numFaceVertices();
 
-    while (!itVertex.isDone())
-    {
-        int index = itVertex.index();
-        checksum.putBytes(&index, sizeof(index));
+    // Fast 64-bit FNV-1a / Murmur-style mix over topology counts, contiguous vertex buffer, and matrix
+    uint64_t h = 14695981039346656037ULL;
+    auto mix64 = [&h](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
 
-        // topology
-        MIntArray connectedVertices;
-        itVertex.getConnectedVertices(connectedVertices);
-        uint numConnectedVertices = connectedVertices.length();
+    mix64(static_cast<uint64_t>(numVerts));
+    mix64(static_cast<uint64_t>(numPolys));
+    mix64(static_cast<uint64_t>(numFaceVerts));
 
-        for (uint i = 0; i < numConnectedVertices; i++)
-        {
-            uint idx = connectedVertices[i];
-            checksum.putBytes(&idx, sizeof(idx));
+    const float* rawPts = meshFn.getRawPoints(&status);
+    if (status && rawPts && numVerts > 0) {
+        const size_t numFloats = static_cast<size_t>(numVerts) * 3;
+        size_t i = 0;
+        for (; i + 1 < numFloats; i += 2) {
+            uint64_t bits = 0;
+            std::memcpy(&bits, rawPts + i, sizeof(uint64_t));
+            mix64(bits);
         }
-
-        // position
-        MPoint point = itVertex.position(MSpace::kObject);
-        checksum.putBytes(&point, sizeof(point));
-
-        itVertex.next();
+        if (i < numFloats) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, rawPts + i, sizeof(uint32_t));
+            mix64(static_cast<uint64_t>(bits));
+        }
+    } else if (numVerts > 0) {
+        MPointArray points;
+        if (meshFn.getPoints(points, MSpace::kObject)) {
+            for (unsigned int i = 0; i < points.length(); ++i) {
+                uint64_t bx = 0, by = 0, bz = 0;
+                std::memcpy(&bx, &points[i].x, sizeof(uint64_t));
+                std::memcpy(&by, &points[i].y, sizeof(uint64_t));
+                std::memcpy(&bz, &points[i].z, sizeof(uint64_t));
+                mix64(bx);
+                mix64(by);
+                mix64(bz);
+            }
+        }
     }
 
-    for (int i = 0; i < 4; i++) {
-        MFloatVector row = offsetMatrix[i];
-        checksum.putBytes(&row, sizeof(row));
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            double val = offsetMatrix[r][c];
+            uint64_t bits = 0;
+            std::memcpy(&bits, &val, sizeof(uint64_t));
+            mix64(bits);
+        }
     }
 
-    return checksum.getResult();
+    // Final avalanche mix to 32-bit int
+    h ^= (h >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= (h >> 33);
+    return static_cast<int>(h ^ (h >> 32));
 }
 
 

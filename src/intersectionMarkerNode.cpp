@@ -496,51 +496,65 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
         this->intersectedFaceIdsA.clear();
         this->intersectedFaceIdsB.clear();
 
-        // Build kernel A
-        std::shared_ptr<SpatialDivisionKernel> kernelA = createKernel(kernelVal);
-        if (!kernelA) {
-            MGlobal::displayError("Invalid kernel type");
-            return MStatus::kFailure;
-        }
-        MBoundingBox bboxA = getBoundingBox(smoothModeAObject == 0 ? meshA : smoothMeshA);
-        bboxA.transformUsing(offsetA);
-        status = kernelA->build(meshAObject, bboxA, offsetA);
-        CHECK_MSTATUS_AND_RETURN_IT(status);
-
-        if (mode == 0) {
-            // Kernel A vs Mesh B Triangles
-            // check intersections
-            status = checkIntersections(meshAObject, meshBObject, kernelA, offsetB);
-            if(status != MStatus::kSuccess) {
-                MGlobal::displayError("Failed to check intersections");
-                return status;
+        if (kernelVal == 0) {
+            // Persistent Embree dynamic BVH refit + rtcCollide fast path
+            if (!embreeA_) {
+                embreeA_ = std::make_unique<EmbreeKernel>();
+            }
+            if (!embreeB_) {
+                embreeB_ = std::make_unique<EmbreeKernel>();
             }
 
-        } else if (mode == 1) {
-            // Kernel A vs Kernel B
-            //
-            // Build kernel B
-            std::shared_ptr<SpatialDivisionKernel> kernelB = createKernel(kernelVal);
-            if (!kernelB) {
+            status = embreeA_->update(meshAObject, offsetA);
+            CHECK_MSTATUS_AND_RETURN_IT(status);
+            status = embreeB_->update(meshBObject, offsetB);
+            CHECK_MSTATUS_AND_RETURN_IT(status);
+
+            embreeA_->collide(*embreeB_, this->intersectedFaceIdsA, this->intersectedFaceIdsB);
+        } else {
+            // Build kernel A (Octree / KDTree)
+            std::shared_ptr<SpatialDivisionKernel> kernelA = createKernel(kernelVal);
+            if (!kernelA) {
                 MGlobal::displayError("Invalid kernel type");
                 return MStatus::kFailure;
             }
-            MBoundingBox bboxB = getBoundingBox(smoothModeBObject == 0 ? meshB : smoothMeshB);
-            bboxB.transformUsing(offsetB);
-            status = kernelB->build(meshBObject, bboxB, offsetB);
+            MBoundingBox bboxA = getBoundingBox(smoothModeAObject == 0 ? meshA : smoothMeshA);
+            bboxA.transformUsing(offsetA);
+            status = kernelA->build(meshAObject, bboxA, offsetA);
             CHECK_MSTATUS_AND_RETURN_IT(status);
 
-            K2KIntersection pairs = kernelA->intersectKernelKernel(*kernelB);
-            for (const auto& pair : pairs.first) {
-                this->intersectedFaceIdsA.insert(pair.faceIndex);
-            }
-            for (const auto& pair : pairs.second) {
-                this->intersectedFaceIdsB.insert(pair.faceIndex);
-            }
+            if (mode == 0) {
+                // Kernel A vs Mesh B Triangles
+                status = checkIntersections(meshAObject, meshBObject, kernelA, offsetB);
+                if(status != MStatus::kSuccess) {
+                    MGlobal::displayError("Failed to check intersections");
+                    return status;
+                }
 
-        } else {
-            MGlobal::displayError("Invalid collision mode");
-            return MStatus::kFailure;
+            } else if (mode == 1) {
+                // Kernel A vs Kernel B
+                std::shared_ptr<SpatialDivisionKernel> kernelB = createKernel(kernelVal);
+                if (!kernelB) {
+                    MGlobal::displayError("Invalid kernel type");
+                    return MStatus::kFailure;
+                }
+                MBoundingBox bboxB = getBoundingBox(smoothModeBObject == 0 ? meshB : smoothMeshB);
+                bboxB.transformUsing(offsetB);
+                status = kernelB->build(meshBObject, bboxB, offsetB);
+                CHECK_MSTATUS_AND_RETURN_IT(status);
+
+                K2KIntersection pairs = kernelA->intersectKernelKernel(*kernelB);
+                for (const auto& pair : pairs.first) {
+                    this->intersectedFaceIdsA.insert(pair.faceIndex);
+                }
+                for (const auto& pair : pairs.second) {
+                    this->intersectedFaceIdsB.insert(pair.faceIndex);
+                }
+
+            } else {
+                MGlobal::displayError("Invalid collision mode");
+                return MStatus::kFailure;
+            }
         }
 
         // -------------------------------------------------------------------------------------------
