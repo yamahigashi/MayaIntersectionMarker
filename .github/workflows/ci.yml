@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+
+jobs:
+  unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch GLM
+        shell: bash
+        run: |
+          git clone --depth 1 --branch 1.0.1 https://github.com/g-truc/glm.git "${RUNNER_TEMP}/glm"
+
+      - name: Configure tests
+        shell: bash
+        run: |
+          cmake -S tests -B build-tests -DCMAKE_BUILD_TYPE=Release -DGLM_DIR="${RUNNER_TEMP}/glm"
+
+      - name: Build tests
+        shell: bash
+        run: |
+          cmake --build build-tests --config Release --parallel
+
+      - name: Run CTest
+        shell: bash
+        run: |
+          ctest --test-dir build-tests -C Release --output-on-failure
