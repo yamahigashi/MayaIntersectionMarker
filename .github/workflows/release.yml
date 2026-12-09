@@ -191,7 +191,7 @@ jobs:
     steps:
       - name: Install build toolchain (Rocky Linux 8 / gcc-toolset-11)
         run: |
-          dnf install -y gcc-toolset-11 cmake make git tar gzip curl findutils
+          dnf install -y gcc-toolset-11 cmake make git tar gzip curl findutils mesa-libGL-devel mesa-libGLU-devel
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
