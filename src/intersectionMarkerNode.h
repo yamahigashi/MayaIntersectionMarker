@@ -11,6 +11,7 @@
 #include <vector>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <utility> // for std::pair
 #include <unordered_set>
 #include <unordered_map>
@@ -45,12 +46,37 @@
 struct pair_hash {
     template <class T1, class T2>
     std::size_t operator () (const std::pair<T1, T2>& p) const {
-        auto h1 = std::hash<T1>{}(p.first);
-        auto h2 = std::hash<T2>{}(p.second); 
+        std::size_t h1 = std::hash<T1>{}(p.first);
+        std::size_t h2 = std::hash<T2>{}(p.second);
+        h1 ^= h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+        return h1;
+    }
+};
 
-        // Mainly for demonstration purposes, i.e. works but is overly simple
-        // In the real world, use sth. like boost.hash_combine
-        return h1 ^ h2;  
+struct CacheKeyType {
+    int checkA;
+    int checkB;
+    short kernelType;
+    short collisionMode;
+
+    bool operator==(const CacheKeyType& other) const {
+        return checkA == other.checkA &&
+               checkB == other.checkB &&
+               kernelType == other.kernelType &&
+               collisionMode == other.collisionMode;
+    }
+};
+
+struct CacheKeyHash {
+    std::size_t operator()(const CacheKeyType& k) const {
+        std::size_t seed = std::hash<int>{}(k.checkA);
+        auto combine = [&seed](std::size_t h) {
+            seed ^= h + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+        };
+        combine(std::hash<int>{}(k.checkB));
+        combine(std::hash<short>{}(k.kernelType));
+        combine(std::hash<short>{}(k.collisionMode));
+        return seed;
     }
 };
 
@@ -64,18 +90,20 @@ struct CacheResultType {
 
 
 
-template <typename CacheKeyType, typename CacheValueType, typename HashFunc>
+template <typename KeyType, typename ValueType, typename HashFunc>
 class LRUCache {
 private:
     size_t max_size_;
-    std::list<std::pair<CacheKeyType, CacheValueType>> list_;
-    std::unordered_map<CacheKeyType, typename std::list<std::pair<CacheKeyType, CacheValueType>>::iterator, HashFunc> map_;
+    mutable std::mutex mutex_;
+    std::list<std::pair<KeyType, ValueType>> list_;
+    std::unordered_map<KeyType, typename std::list<std::pair<KeyType, ValueType>>::iterator, HashFunc> map_;
 
 public:
     LRUCache(size_t max_size) : max_size_(max_size) {}
 
-    void put(const CacheKeyType& key, const CacheValueType& value)
+    void put(const KeyType& key, const ValueType& value)
     {
+        std::lock_guard<std::mutex> lock(mutex_);
         auto iter = map_.find(key);
         if (iter != map_.end())
         {
@@ -97,24 +125,30 @@ public:
         }
     }
 
-    CacheValueType get(const CacheKeyType& key)
+    bool tryGet(const KeyType& key, ValueType& outValue)
     {
+        std::lock_guard<std::mutex> lock(mutex_);
         auto iter = map_.find(key);
         if (iter != map_.end())
         {
-            // Move the accessed item to the front of the list
             list_.splice(list_.begin(), list_, iter->second);
-            return iter->second->second;
+            outValue = iter->second->second;
+            return true;
         }
-        else
-        {
-            throw std::out_of_range("Key not found in cache");
+        return false;
+    }
+
+    ValueType get(const KeyType& key)
+    {
+        ValueType result;
+        if (tryGet(key, result)) {
+            return result;
         }
+        throw std::out_of_range("Key not found in cache");
     }
 };
 
-using CacheKeyType = std::pair<int, int>;
-using CacheType = LRUCache<CacheKeyType, CacheResultType, pair_hash>;
+using CacheType = LRUCache<CacheKeyType, CacheResultType, CacheKeyHash>;
 
 
 class IntersectionMarkerNode : public MPxLocatorNode
@@ -136,6 +170,7 @@ public:
     static MStatus      getCacheKeyFromMesh(MObject &meshObjA, MObject &meshObjB, std::string &key);
 
 std::shared_ptr<SpatialDivisionKernel> getActiveKernel() const;
+std::shared_ptr<SpatialDivisionKernel> createKernel(short kernelValue) const;
             MStatus     checkIntersections(MObject &meshAObject, MObject &meshBObject, std::shared_ptr<SpatialDivisionKernel> kernel, MMatrix offset);
             MStatus     preEvaluation(const MDGContext& context, const MEvaluationNode& evaluationNode) override;
             MStatus     getInputDagMesh(const MObject inputAttr, MFnMesh &outMesh) const;
@@ -181,4 +216,9 @@ public:
   static CacheType      cache;
     std::unordered_set<int> intersectedFaceIdsA;
     std::unordered_set<int> intersectedFaceIdsB;
+
+private:
+    short               lastKernelType_ = -1;
+    short               lastCollisionMode_ = -1;
+    bool                hasComputed_ = false;
 };

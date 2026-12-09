@@ -98,15 +98,16 @@ MUserData* IntersectionMarkerDrawOverride::prepareForDraw(
     CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: getChecksumA failed");
     status = node->getChecksumB(checkSumB);
     CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: getChecksumB failed");
-    int newChecksum = checkSumA ^ checkSumB;
-    if (newChecksum > 0 && newChecksum == prevChecksum) {
+    if (hasPrevChecksum && checkSumA == prevChecksumA && checkSumB == prevChecksumB) {
         return data;
     }
 
     // Reset face data
     data->faces.clear();
 
-    prevChecksum = newChecksum;
+    hasPrevChecksum = true;
+    prevChecksumA = checkSumA;
+    prevChecksumB = checkSumB;
 
     MFnMesh meshAFn;
     int smoothModeA;
@@ -258,12 +259,16 @@ void IntersectionMarkerDrawOverride::addUIDrawables(
         // for each face
         for (const IntersectionMarkerData::FaceData& face : markerData->faces) {
             // draw the face
-            drawManager.setColor(MColor(1.0f, 0.0f, 0.0f));
-            drawManager.mesh(MHWRender::MUIDrawManager::kTriangles, face.vertices);
+            if (face.vertices.length() > 0) {
+                drawManager.setColor(MColor(1.0f, 0.0f, 0.0f));
+                drawManager.mesh(MHWRender::MUIDrawManager::kTriangles, face.vertices);
+            }
 
             // draw the edges
-            drawManager.setColor(MColor(0.0f, 0.015f, 0.3764f));
-            drawManager.mesh(MHWRender::MUIDrawManager::kLines, face.edges);
+            if (face.edges.length() > 0) {
+                drawManager.setColor(MColor(0.0f, 0.015f, 0.3764f));
+                drawManager.mesh(MHWRender::MUIDrawManager::kLines, face.edges);
+            }
         }
     }
     drawManager.endDrawable();

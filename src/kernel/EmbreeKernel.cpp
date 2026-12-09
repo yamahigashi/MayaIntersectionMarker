@@ -21,6 +21,8 @@
 #include <stack>
 #include <queue>
 #include <vector>
+#include <cmath>
+#include <limits>
 #include <cstdint>
 #include <functional>
 #include <cassert>
@@ -42,8 +44,13 @@ void splitPrimitive (const RTCBuildPrimitive* prim, unsigned int dim, float pos,
 {
     assert(dim < 3);
     assert(prim->geomID == 0);
-    *(MBoundingBox*) lprim = *(MBoundingBox*) prim;
-    *(MBoundingBox*) rprim = *(MBoundingBox*) prim;
+    lprim->lower_x = prim->lower_x;
+    lprim->lower_y = prim->lower_y;
+    lprim->lower_z = prim->lower_z;
+    lprim->upper_x = prim->upper_x;
+    lprim->upper_y = prim->upper_y;
+    lprim->upper_z = prim->upper_z;
+    *rprim = *lprim;
     (&lprim->upper_x)[dim] = pos;
     (&rprim->lower_x)[dim] = pos;
 }
@@ -81,9 +88,37 @@ void errorHandler(void* userPtr, enum RTCError code, const char* str)
     }
 }
 
+static inline float roundDownToFloat(double v)
+{
+    float f = static_cast<float>(v);
+    if (static_cast<double>(f) > v) {
+        f = std::nextafter(f, -std::numeric_limits<float>::infinity());
+    }
+    return f;
+}
+
+static inline float roundUpToFloat(double v)
+{
+    float f = static_cast<float>(v);
+    if (static_cast<double>(f) < v) {
+        f = std::nextafter(f, std::numeric_limits<float>::infinity());
+    }
+    return f;
+}
+
 MStatus EmbreeKernel::build(const MObject& meshObject, const MBoundingBox& bbox, const MMatrix& offsetMatrix)
 {
     MStatus status;
+
+    if (this->bvh) {
+        rtcReleaseBVH(this->bvh);
+        this->bvh = nullptr;
+    }
+    if (this->device) {
+        rtcReleaseDevice(this->device);
+        this->device = nullptr;
+    }
+    this->root = nullptr;
 
     this->device = rtcNewDevice(nullptr);
     if(!this->device)
@@ -124,13 +159,13 @@ MStatus EmbreeKernel::build(const MObject& meshObject, const MBoundingBox& bbox,
                     points[2] * offsetMatrix);
 
             RTCBuildPrimitive prim;
-            prim.lower_x = (float)triangle.bbox.min().x;
-            prim.lower_y = (float)triangle.bbox.min().y;
-            prim.lower_z = (float)triangle.bbox.min().z;
+            prim.lower_x = roundDownToFloat(triangle.bbox.min().x);
+            prim.lower_y = roundDownToFloat(triangle.bbox.min().y);
+            prim.lower_z = roundDownToFloat(triangle.bbox.min().z);
             prim.geomID = 0;
-            prim.upper_x = (float)triangle.bbox.max().x;
-            prim.upper_y = (float)triangle.bbox.max().y;
-            prim.upper_z = (float)triangle.bbox.max().z;
+            prim.upper_x = roundUpToFloat(triangle.bbox.max().x);
+            prim.upper_y = roundUpToFloat(triangle.bbox.max().y);
+            prim.upper_z = roundUpToFloat(triangle.bbox.max().z);
             prim.primID = primId;
             primitives.push_back(prim);
 
@@ -138,6 +173,11 @@ MStatus EmbreeKernel::build(const MObject& meshObject, const MBoundingBox& bbox,
 
             primId++;
         }
+    }
+
+    if (primitives.empty()) {
+        this->root = nullptr;
+        return MStatus::kSuccess;
     }
 
     // Build BVH
@@ -180,6 +220,9 @@ MStatus EmbreeKernel::build(const MObject& meshObject, const MBoundingBox& bbox,
 std::vector<TriangleData> EmbreeKernel::intersectKernelTriangle(const TriangleData& triangleB) const
 {
     std::vector<TriangleData> intersectingA;
+    if (!root) {
+        return intersectingA;
+    }
 
     std::stack<Node*> stack;
     stack.push(root);
@@ -206,38 +249,14 @@ std::vector<TriangleData> EmbreeKernel::intersectKernelTriangle(const TriangleDa
         }
 
         if (isALeaf) {
-
-            // While it's possible to determine intersections between bounding boxes and
-            // decide if they can be skipped, the subsequent code for triangle-to-triangle
-            // intersection checks is quite similar. Therefore, it might be more efficient
-            // to leave this task to the triangle-to-triangle intersection checks
-            // if (!intersectBoxBox(currentNode->leaf()->bounds, triangleB.bbox)) {
-            //     continue;
-            // }
-
-            int index = currentNode->leaf()->id;
-            TriangleData triangleA = this->triangles[index];
-            if (intersectTriangleTriangle(triangleB, triangleA)) {
-                intersectingA.push_back(triangleA);
+            LeafNode* leaf = currentNode->leaf();
+            for (size_t i = 0; i < leaf->numPrims; ++i) {
+                const TriangleData& triangleA = this->triangles[leaf->ids[i]];
+                if (intersectBoxBox(triangleA.bbox, triangleB.bbox) &&
+                    intersectTriangleTriangle(triangleB, triangleA)) {
+                    intersectingA.push_back(triangleA);
+                }
             }
-
-            // Depending on the quality of the BVH, overlapping regions might cause
-            // adjacent faces to be skipped. It's essential to address this issue.
-            // If this happens, we can check the adjacent triangles as well.
-            //
-            // if (index > 0) {
-            //     triangleA = this->triangles[index-1];
-            //     if (intersectTriangleTriangle(triangleB, triangleA)) {
-            //         intersectingA.push_back(triangleA);
-            //     }
-            // }
-            // 
-            // if (index < this->triangles.size()-1) {
-            //     triangleA = this->triangles[index+1];
-            //     if (intersectTriangleTriangle(triangleB, triangleA)) {
-            //         intersectingA.push_back(triangleA);
-            //     }
-            // }
         }
 
     };
@@ -317,7 +336,7 @@ K2KIntersection EmbreeKernel::intersectKernelKernel(
     std::vector<TriangleData> intersectedTrianglesB;
 
     EmbreeKernel* other = dynamic_cast<EmbreeKernel*>(&otherKernel);
-    if (!other) {
+    if (!other || !this->root || !other->root) {
         return std::make_pair(intersectedTrianglesA, intersectedTrianglesB);
     }
 
@@ -329,15 +348,19 @@ K2KIntersection EmbreeKernel::intersectKernelKernel(
         Node* nodeB = pair.second;
 
         if (nodeA->isLeaf() && nodeB->isLeaf()) {
-            int nodeAId = nodeA->leaf()->id;
-            int nodeBId = nodeB->leaf()->id;
+            LeafNode* leafA = nodeA->leaf();
+            LeafNode* leafB = nodeB->leaf();
 
-            TriangleData triA = this->triangles[nodeAId];
-            TriangleData triB = other->triangles[nodeBId];
-
-            if (intersectTriangleTriangle(triA, triB)) {
-                intersectedTrianglesA.push_back(triA);
-                intersectedTrianglesB.push_back(triB);
+            for (size_t i = 0; i < leafA->numPrims; ++i) {
+                const TriangleData& triA = this->triangles[leafA->ids[i]];
+                for (size_t j = 0; j < leafB->numPrims; ++j) {
+                    const TriangleData& triB = other->triangles[leafB->ids[j]];
+                    if (intersectBoxBox(triA.bbox, triB.bbox) &&
+                        intersectTriangleTriangle(triA, triB)) {
+                        intersectedTrianglesA.push_back(triA);
+                        intersectedTrianglesB.push_back(triB);
+                    }
+                }
             }
         }
     }

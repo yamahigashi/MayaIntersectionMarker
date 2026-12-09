@@ -20,15 +20,13 @@ MStatus OctreeKernel::build(const MObject& meshObject, const MBoundingBox& bbox,
     // Clear previous data if exists
     if (root != nullptr) {
         clear(root);
+        root = nullptr;
     }
 
-    root = new OctreeNode;
-    root->boundingBox = bbox;
-
-    // Iterate over all polygons in the mesh
-    TriangleData triangle;
+    // Collect all transformed triangles and compute an enclosing root bounding box
+    std::vector<TriangleData> triangles;
+    MBoundingBox actualBox;
     MItMeshPolygon itPoly(meshObject);
-    // MGlobal::displayInfo("Building octree...");
     for (; !itPoly.isDone(); itPoly.next()) {
 
         int numTriangles;
@@ -45,9 +43,20 @@ MStatus OctreeKernel::build(const MObject& meshObject, const MBoundingBox& bbox,
             MPoint p2 = points[2] * offsetMatrix;
 
             TriangleData triangle(itPoly.index(), i, p0, p1, p2);
-            // Add the triangle to the octree
-            insertTriangle(root, triangle, 0);
+            actualBox.expand(triangle.bbox);
+            triangles.push_back(triangle);
         }
+    }
+
+    if (triangles.empty()) {
+        return MStatus::kSuccess;
+    }
+
+    root = new OctreeNode;
+    root->boundingBox = actualBox;
+
+    for (const TriangleData& triangle : triangles) {
+        insertTriangle(root, triangle, 0);
     }
 
     return MStatus::kSuccess;
@@ -59,35 +68,39 @@ int MAX_DEPTH = 32;
 
 void OctreeKernel::insertTriangle(OctreeNode* node, const TriangleData& triangle, int depth)
 {
-    if (depth > MAX_DEPTH) {
-        // MGlobal::displayError("Octree depth exceeded!");
-
-        // If we have reached the maximum depth, add the triangle to this node
+    if (depth >= MAX_DEPTH) {
         node->triangles.push_back(triangle);
         return;
     }
 
     if (node->isLeaf()) {
-        if (node->triangles.size() < MAX_TRIANGLES_PER_NODE) {
-            // If this leaf node can still hold more triangles, add it here
-            node->triangles.push_back(triangle);
-        } else {
-            // If this leaf node is full, split it and then try to add the triangle again
-            splitNode(node);
-            insertTriangle(node, triangle , depth + 1);
+        node->triangles.push_back(triangle);
+        if (static_cast<int>(node->triangles.size()) > MAX_TRIANGLES_PER_NODE) {
+            if (node->boundingBox.width() > 0.0 ||
+                node->boundingBox.height() > 0.0 ||
+                node->boundingBox.depth() > 0.0) {
+                splitNode(node);
+            }
         }
     } else {
-        // If this is not a leaf node, try to add the triangle to its children
-        bool inserted = false;
+        // Insert into a child only if the triangle's bbox overlaps strictly one child;
+        // spanning triangles stay in this internal node so they are never dropped or duplicated.
+        int overlapCount = 0;
+        int singleChild = -1;
         for (int i = 0; i < 8; ++i) {
-            if (node->children[i] != nullptr && boxContainsAnyVertices(node->children[i]->boundingBox, triangle)) {
-                insertTriangle(node->children[i], triangle , depth + 1);
-                inserted = true;
+            if (node->children[i] != nullptr &&
+                intersectBoxBox(node->children[i]->boundingBox, triangle.bbox)) {
+                ++overlapCount;
+                singleChild = i;
+                if (overlapCount > 1) {
+                    break;
+                }
             }
         }
 
-        // If the triangle was not added to any of the children, add it to this node
-        if (!inserted) {
+        if (overlapCount == 1) {
+            insertTriangle(node->children[singleChild], triangle, depth + 1);
+        } else {
             node->triangles.push_back(triangle);
         }
     }
@@ -118,41 +131,29 @@ void OctreeKernel::splitNode(OctreeNode* node)
         node->children[i]->boundingBox = boxes[i];
     }
 
-    // Move triangles to child nodes
+    // Move non-spanning triangles to child nodes; keep spanning triangles in current node
+    std::vector<TriangleData> spanningTriangles;
     for (const TriangleData& triangle : node->triangles) {
-        bool inserted = false;
+        int overlapCount = 0;
+        int singleChild = -1;
         for (int i = 0; i < 8; ++i) {
-            if (boxContainsAllVertices(boxes[i], triangle)) {
-                node->children[i]->triangles.push_back(triangle);
-                inserted = true;
-                break;
+            if (intersectBoxBox(boxes[i], triangle.bbox)) {
+                ++overlapCount;
+                singleChild = i;
+                if (overlapCount > 1) {
+                    break;
+                }
             }
         }
 
-        if (!inserted) {
-            // most likely the triangle is outside the bounding box
-            // treat nearest child as the one that contains the center of gravity
-
-            MPoint baryCenter = (
-                    triangle.vertices[0] +
-                    triangle.vertices[1] +
-                    triangle.vertices[2]) / 3.0;
-
-            int nearestChild = 0;
-            double minDistance = (boxes[0].center() - baryCenter).length();
-            for (int i = 1; i < 8; ++i) {
-                double distance = (boxes[i].center() - baryCenter).length();
-                if (distance < minDistance) {
-                    minDistance = distance;
-                    nearestChild = i;
-                }
-            }
-            node->children[nearestChild]->triangles.push_back(triangle);
+        if (overlapCount == 1) {
+            node->children[singleChild]->triangles.push_back(triangle);
+        } else {
+            spanningTriangles.push_back(triangle);
         }
     }
 
-    // Clear triangles in current node
-    node->triangles.clear();
+    node->triangles.swap(spanningTriangles);
 }
 
 
@@ -169,17 +170,16 @@ std::vector<TriangleData> OctreeKernel::intersectKernelTriangle(const TriangleDa
         OctreeNode* currentNode = nodesToCheck.front();
         nodesToCheck.pop();
 
-        if (intersectBoxTriangle(currentNode->boundingBox, incomingTri)) {
-
-            if (currentNode->isLeaf()) {
-                for (const TriangleData& ourTri: currentNode->triangles) {
-                    if (intersectTriangleTriangle(ourTri, incomingTri)) {
-                        intersectedTriangles.push_back(ourTri);
-                    }
+        if (intersectBoxBox(currentNode->boundingBox, incomingTri.bbox)) {
+            // Check triangles stored at this node (both internal spanning triangles and leaf triangles)
+            for (const TriangleData& ourTri : currentNode->triangles) {
+                if (intersectBoxBox(ourTri.bbox, incomingTri.bbox) &&
+                    intersectTriangleTriangle(ourTri, incomingTri)) {
+                    intersectedTriangles.push_back(ourTri);
                 }
-            } else {
-                // If the current node is a leaf and its bounding box intersects with the triangle,
-                // If the current node is not a leaf, then check its children
+            }
+
+            if (!currentNode->isLeaf()) {
                 for (int i = 0; i < 8; ++i) {
                     if (currentNode->children[i] != nullptr) {
                         nodesToCheck.push(currentNode->children[i]);
@@ -209,36 +209,100 @@ void OctreeKernel::clear(OctreeNode* node)
 }
 
 
-void intersectOctreeNodesRecursive(
-        OctreeNode* nodeA,
-        OctreeNode* nodeB,
-        std::vector<std::pair<OctreeNode*, OctreeNode*>>& intersectedNodes
+static void intersectOctreeNodeTrisWithSubtree(
+        const OctreeNode* nodeA,
+        const OctreeNode* subtreeB,
+        bool swapAB,
+        std::vector<TriangleData>& outA,
+        std::vector<TriangleData>& outB
 ) {
+    if (!nodeA || !subtreeB || nodeA->triangles.empty()) {
+        return;
+    }
+    if (!nodeA->boundingBox.intersects(subtreeB->boundingBox)) {
+        return;
+    }
+
+    for (const TriangleData& triA : nodeA->triangles) {
+        if (!intersectBoxBox(triA.bbox, subtreeB->boundingBox)) {
+            continue;
+        }
+        for (const TriangleData& triB : subtreeB->triangles) {
+            if (intersectBoxBox(triA.bbox, triB.bbox) &&
+                intersectTriangleTriangle(triA, triB)) {
+                if (!swapAB) {
+                    outA.push_back(triA);
+                    outB.push_back(triB);
+                } else {
+                    outA.push_back(triB);
+                    outB.push_back(triA);
+                }
+            }
+        }
+    }
+
+    if (!subtreeB->isLeaf()) {
+        for (int j = 0; j < 8; ++j) {
+            if (subtreeB->children[j] != nullptr) {
+                intersectOctreeNodeTrisWithSubtree(nodeA, subtreeB->children[j], swapAB, outA, outB);
+            }
+        }
+    }
+}
+
+
+static void intersectOctreeNodesRecursive(
+        const OctreeNode* nodeA,
+        const OctreeNode* nodeB,
+        std::vector<TriangleData>& outA,
+        std::vector<TriangleData>& outB
+) {
+    if (!nodeA || !nodeB) {
+        return;
+    }
     if (!nodeA->boundingBox.intersects(nodeB->boundingBox)) {
         return;
     }
 
-    if (nodeA->isLeaf() && nodeB->isLeaf()) {
-        intersectedNodes.push_back(std::make_pair(nodeA, nodeB));
-    } else {
-        if (nodeA->isLeaf()) {
-            for (int i = 0; i < 8; ++i) {
-                if (nodeB->children[i] != nullptr) {
-                    intersectOctreeNodesRecursive(nodeA, nodeB->children[i], intersectedNodes);
-                }
+    // 1. Test triangles stored directly at (nodeA, nodeB)
+    for (const TriangleData& triA : nodeA->triangles) {
+        if (!intersectBoxBox(triA.bbox, nodeB->boundingBox)) {
+            continue;
+        }
+        for (const TriangleData& triB : nodeB->triangles) {
+            if (intersectBoxBox(triA.bbox, triB.bbox) &&
+                intersectTriangleTriangle(triA, triB)) {
+                outA.push_back(triA);
+                outB.push_back(triB);
             }
-        } else if (nodeB->isLeaf()) {
-            for (int i = 0; i < 8; ++i) {
-                if (nodeA->children[i] != nullptr) {
-                    intersectOctreeNodesRecursive(nodeA->children[i], nodeB, intersectedNodes);
-                }
+        }
+    }
+
+    // 2. Test nodeA's own triangles against all descendants of nodeB
+    if (!nodeB->isLeaf() && !nodeA->triangles.empty()) {
+        for (int j = 0; j < 8; ++j) {
+            if (nodeB->children[j] != nullptr) {
+                intersectOctreeNodeTrisWithSubtree(nodeA, nodeB->children[j], false, outA, outB);
             }
-        } else {
-            for (int i = 0; i < 8; ++i) {
-                for (int j = 0; j < 8; ++j) {
-                    if (nodeA->children[i] != nullptr && nodeB->children[j] != nullptr) {
-                        intersectOctreeNodesRecursive(nodeA->children[i], nodeB->children[j], intersectedNodes);
-                    }
+        }
+    }
+
+    // 3. Test nodeB's own triangles against all descendants of nodeA
+    if (!nodeA->isLeaf() && !nodeB->triangles.empty()) {
+        for (int i = 0; i < 8; ++i) {
+            if (nodeA->children[i] != nullptr) {
+                intersectOctreeNodeTrisWithSubtree(nodeB, nodeA->children[i], true, outA, outB);
+            }
+        }
+    }
+
+    // 4. Recurse on child-child pairs
+    if (!nodeA->isLeaf() && !nodeB->isLeaf()) {
+        for (int i = 0; i < 8; ++i) {
+            if (nodeA->children[i] == nullptr) continue;
+            for (int j = 0; j < 8; ++j) {
+                if (nodeB->children[j] != nullptr) {
+                    intersectOctreeNodesRecursive(nodeA->children[i], nodeB->children[j], outA, outB);
                 }
             }
         }
@@ -259,24 +323,11 @@ K2KIntersection OctreeKernel::intersectKernelKernel(
         return std::make_pair(intersectedTrianglesA, intersectedTrianglesB);
     }
 
-    std::vector<std::pair<OctreeNode*, OctreeNode*>> intersectedNodes;
-    intersectOctreeNodesRecursive(this->root, other->root, intersectedNodes);
-
-    for (const auto& pair : intersectedNodes) {
-        OctreeNode* nodeA = pair.first;
-        OctreeNode* nodeB = pair.second;
-
-        if (nodeA->isLeaf() && nodeB->isLeaf()) {
-            for (TriangleData triA : nodeA->triangles) {
-                for (TriangleData triB : nodeB->triangles) {
-                    if (intersectTriangleTriangle(triA, triB)) {
-                        intersectedTrianglesA.push_back(triA);
-                        intersectedTrianglesB.push_back(triB);
-                    }
-                }
-            }
-        }
+    if (!this->root || !other->root) {
+        return std::make_pair(intersectedTrianglesA, intersectedTrianglesB);
     }
+
+    intersectOctreeNodesRecursive(this->root, other->root, intersectedTrianglesA, intersectedTrianglesB);
 
     return std::make_pair(intersectedTrianglesA, intersectedTrianglesB);
 }

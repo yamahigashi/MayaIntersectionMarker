@@ -126,9 +126,16 @@ MStatus IntersectionMarkerCommand::doIt(const MArgList& argList)
     status = dgMod.doIt();
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
-    // offset matrix
-    MPlug meshAMatrixPlug = MFnDependencyNode(meshFnA.parent(0)).findPlug("matrix", false, &status);
-    MPlug meshBMatrixPlug = MFnDependencyNode(meshFnB.parent(0)).findPlug("matrix", false, &status);
+    // offset matrix (worldMatrix handles nested hierarchies and instanced shapes)
+    MPlug worldMatrixArrayA = MFnDagNode(meshA).findPlug("worldMatrix", false, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    MPlug meshAMatrixPlug = worldMatrixArrayA.elementByLogicalIndex(meshA.instanceNumber(), &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+
+    MPlug worldMatrixArrayB = MFnDagNode(meshB).findPlug("worldMatrix", false, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    MPlug meshBMatrixPlug = worldMatrixArrayB.elementByLogicalIndex(meshB.instanceNumber(), &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
 
     MPlug markerOffsetAPlug = markerNodeFn.findPlug("offsetMatrixA", false, &status);
     MPlug markerOffsetBPlug = markerNodeFn.findPlug("offsetMatrixB", false, &status);

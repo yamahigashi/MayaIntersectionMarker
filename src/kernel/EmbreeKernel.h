@@ -80,25 +80,28 @@ struct InnerNode : public Node
 
 struct LeafNode : public Node
 {
-    unsigned id;
+    unsigned* ids;
+    size_t numPrims;
     MBoundingBox bounds;
     bool  isLeaf()   { return true; }
 
-    LeafNode (unsigned id, const MBoundingBox& bounds)
-        : id(id), bounds(bounds) {}
+    LeafNode (unsigned* ids, size_t numPrims, const MBoundingBox& bounds)
+        : ids(ids), numPrims(numPrims), bounds(bounds) {}
 
     static void* create (RTCThreadLocalAllocator alloc, const RTCBuildPrimitive* prims, size_t numPrims, void* userPtr)
     {
-        assert(numPrims == 1);
-        void* ptr = rtcThreadLocalAlloc(alloc,sizeof(LeafNode),16);
-        // return (void*) new (ptr) LeafNode(prims->primID,*(MBoundingBox*)prims);
-            MBoundingBox box(
-                MPoint(prims->lower_x, prims->lower_y, prims->lower_z),
-                MPoint(prims->upper_x, prims->upper_y, prims->upper_z)
-            );
+        assert(numPrims > 0);
+        void* ptr = rtcThreadLocalAlloc(alloc, sizeof(LeafNode), 16);
+        unsigned* idArray = (unsigned*)rtcThreadLocalAlloc(alloc, sizeof(unsigned) * numPrims, 16);
 
-        Node *node = new (ptr) LeafNode(prims->primID, box);
-        // Node *node = new (ptr) LeafNode(prims->primID, *(MBoundingBox*)prims);
+        MBoundingBox box;
+        for (size_t i = 0; i < numPrims; ++i) {
+            idArray[i] = prims[i].primID;
+            box.expand(MPoint(prims[i].lower_x, prims[i].lower_y, prims[i].lower_z));
+            box.expand(MPoint(prims[i].upper_x, prims[i].upper_y, prims[i].upper_z));
+        }
+
+        Node *node = new (ptr) LeafNode(idArray, numPrims, box);
         return (void *)node;
     }
 
@@ -124,13 +127,13 @@ public:
 
                       MStatus build(const MObject& meshObject, const MBoundingBox& bbox, const MMatrix& offsetMatrix) override;
     std::vector<TriangleData> intersectKernelTriangle(const TriangleData& triangle) const override;
-              K2KIntersection intersectKernelKernel(SpatialDivisionKernel& otherKernel) const;
+              K2KIntersection intersectKernelKernel(SpatialDivisionKernel& otherKernel) const override;
 
 private:
-         RTCBVH bvh;
-      RTCDevice device;
-           Node *root;
-            int bvhDepth;
+         RTCBVH bvh = nullptr;
+      RTCDevice device = nullptr;
+           Node *root = nullptr;
+            int bvhDepth = 0;
 TriangleStorage triangles;
 
 };

@@ -82,5 +82,7 @@ private:
             const MMatrix& offsetMatrix
     );
 
-    int prevChecksum = -1;
+    bool hasPrevChecksum = false;
+    int prevChecksumA = 0;
+    int prevChecksumB = 0;
 };

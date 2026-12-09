@@ -34,13 +34,14 @@ public:
 
     MStatus build(const MObject& meshObject, const MBoundingBox& bbox, const MMatrix& offsetMatrix) override;
     std::vector<TriangleData> intersectKernelTriangle(const TriangleData& triangle) const override;
-    K2KIntersection intersectKernelKernel(SpatialDivisionKernel& otherKernel) const override { return K2KIntersection(); }
+    K2KIntersection intersectKernelKernel(SpatialDivisionKernel& otherKernel) const override;
 
 private:
     KDTreeNode* root;
     const int maxTrianglesPerLeaf = 4;
+    const int maxDepth = 32;
 
-    void insertTriangle(KDTreeNode* node, const TriangleData& triangle);
+    void insertTriangle(KDTreeNode* node, const TriangleData& triangle, int depth = 0);
     void splitNode(KDTreeNode* node);
     void clear(KDTreeNode* node);
     void setChildBoundingBoxes(KDTreeNode* node);

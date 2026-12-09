@@ -9,6 +9,10 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include <cmath>
+#include <cfloat>
+#include <limits>
+#include <stdexcept>
 
 #include <maya/MGlobal.h>
 #include <maya/MItMeshVertex.h>
@@ -33,6 +37,10 @@
 #define   likely(expr) __builtin_expect((bool)(expr),true )
 #define unlikely(expr) __builtin_expect((bool)(expr),false)
 #endif
+#endif
+
+#if !defined(__forceinline) && !defined(_MSC_VER)
+#define __forceinline inline
 #endif
 
 struct TriangleData
@@ -325,6 +333,18 @@ __forceinline int maxDim( const glm::vec3& a )
     }
 }
 
+__forceinline int maxDim( const glm::dvec3& a )
+{
+    const double ax = std::fabs(a.x);
+    const double ay = std::fabs(a.y);
+    const double az = std::fabs(a.z);
+    if (ax > ay) {
+        if (ax > az) return 0; else return 2;
+    } else {
+        if (ay > az) return 1; else return 2;
+    }
+}
+
 
 __forceinline float det(const glm::vec2& a, const glm::vec2& b) {
     return a.x * b.y - a.y * b.x;
@@ -337,7 +357,7 @@ __forceinline float computePointOnSegment(
         float ratioB
 ) {
     if (std::fabs(ratioA - ratioB) < std::numeric_limits<float>::epsilon()) {
-        throw std::invalid_argument("ratioA and ratioB are too close");
+        return 0.5f * (pointA + pointB);
     }
 
     float ratio = ratioA / (ratioA - ratioB);
@@ -379,7 +399,69 @@ static inline bool intersect_line_line(
 }
 
 
-// ref: https://github.com/embree/embree/blob/0fcb306c9176221219dd15e27fe0527ed334948f/kernels/geometry/triangle_triangle_intersector.h#L66
+static inline bool intersectTriangleTriangle (
+    const glm::dvec2& a0,
+    const glm::dvec2& a1,
+    const glm::dvec2& a2,
+
+    const glm::dvec2& b0,
+    const glm::dvec2& b1,
+    const glm::dvec2& b2
+) {
+    const glm::dvec2 triA[3] = { a0, a1, a2 };
+    const glm::dvec2 triB[3] = { b0, b1, b2 };
+
+    auto edgeScale2 = [](const glm::dvec2 t[3]) {
+        const glm::dvec2 e0 = t[1] - t[0];
+        const glm::dvec2 e1 = t[2] - t[1];
+        const glm::dvec2 e2 = t[0] - t[2];
+        return (std::max)({ glm::dot(e0, e0), glm::dot(e1, e1), glm::dot(e2, e2) });
+    };
+
+    const double scaleA2 = edgeScale2(triA);
+    const double scaleB2 = edgeScale2(triB);
+    const double areaA = std::fabs((a1.x - a0.x) * (a2.y - a0.y) - (a1.y - a0.y) * (a2.x - a0.x));
+    const double areaB = std::fabs((b1.x - b0.x) * (b2.y - b0.y) - (b1.y - b0.y) * (b2.x - b0.x));
+    if (scaleA2 <= 0.0 || areaA <= 1e-12 * scaleA2) return false;
+    if (scaleB2 <= 0.0 || areaB <= 1e-12 * scaleB2) return false;
+
+    const double scale = (std::max)(std::sqrt(scaleA2), std::sqrt(scaleB2));
+
+    auto isSeparatingAxis = [&](const glm::dvec2& edge) -> bool {
+        const glm::dvec2 axis(-edge.y, edge.x);
+        const double axisLen = glm::length(axis);
+        if (axisLen <= 0.0) return false;
+
+        double minA = glm::dot(axis, triA[0]);
+        double maxA = minA;
+        for (int i = 1; i < 3; ++i) {
+            const double p = glm::dot(axis, triA[i]);
+            if (p < minA) minA = p;
+            if (p > maxA) maxA = p;
+        }
+
+        double minB = glm::dot(axis, triB[0]);
+        double maxB = minB;
+        for (int i = 1; i < 3; ++i) {
+            const double p = glm::dot(axis, triB[i]);
+            if (p < minB) minB = p;
+            if (p > maxB) maxB = p;
+        }
+
+        const double tol = 1e-11 * axisLen * scale;
+        return (maxA < minB - tol) || (maxB < minA - tol);
+    };
+
+    for (int i = 0; i < 3; ++i) {
+        if (isSeparatingAxis(triA[(i + 1) % 3] - triA[i])) return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (isSeparatingAxis(triB[(i + 1) % 3] - triB[i])) return false;
+    }
+
+    return true;
+}
+
 static inline bool intersectTriangleTriangle (
     const glm::vec2& a0,
     const glm::vec2& a1,
@@ -389,51 +471,139 @@ static inline bool intersectTriangleTriangle (
     const glm::vec2& b1,
     const glm::vec2& b2
 ) {
-
-    return true;
-
-    const bool a01_b01 = intersect_line_line(a0,a1,b0,b1); 
-    if (a01_b01) return true;
-
-    const bool a01_b12 = intersect_line_line(a0,a1,b1,b2);
-    if (a01_b12) return true;
-
-    const bool a01_b20 = intersect_line_line(a0,a1,b2,b0);
-    if (a01_b20) return true;
-
-    const bool a12_b01 = intersect_line_line(a1,a2,b0,b1);
-    if (a12_b01) return true;
-
-    const bool a12_b12 = intersect_line_line(a1,a2,b1,b2);
-    if (a12_b12) return true;
-
-    const bool a12_b20 = intersect_line_line(a1,a2,b2,b0);
-    if (a12_b20) return true;
-
-    const bool a20_b01 = intersect_line_line(a2,a0,b0,b1);
-    if (a20_b01) return true;
-
-    const bool a20_b12 = intersect_line_line(a2,a0,b1,b2);
-    if (a20_b12) return true;
-
-    const bool a20_b20 = intersect_line_line(a2,a0,b2,b0);
-    if (a20_b20) return true;
-
-    bool a_in_b = (
-            point_inside_triangle(a0,b0,b1,b2) &&
-            point_inside_triangle(a1,b0,b1,b2) &&
-            point_inside_triangle(a2,b0,b1,b2)
+    return intersectTriangleTriangle(
+        glm::dvec2(a0.x, a0.y),
+        glm::dvec2(a1.x, a1.y),
+        glm::dvec2(a2.x, a2.y),
+        glm::dvec2(b0.x, b0.y),
+        glm::dvec2(b1.x, b1.y),
+        glm::dvec2(b2.x, b2.y)
     );
-    if (a_in_b) return true;
+}
 
-    bool b_in_a = (
-            point_inside_triangle(b0,a0,a1,a2) &&
-            point_inside_triangle(b1,a0,a1,a2) &&
-            point_inside_triangle(b2,a0,a1,a2)
-    );
-    if (b_in_a) return true;
 
-    return false;
+static inline bool intersectTriangleTriangle (
+    const glm::dvec3& a0,
+    const glm::dvec3& a1,
+    const glm::dvec3& a2,
+
+    const glm::dvec3& b0,
+    const glm::dvec3& b1,
+    const glm::dvec3& b2
+) {
+    // Shift to a local origin at a0 to preserve precision at far coordinates.
+    const glm::dvec3 p0(0.0, 0.0, 0.0);
+    const glm::dvec3 p1 = a1 - a0;
+    const glm::dvec3 p2 = a2 - a0;
+    const glm::dvec3 q0 = b0 - a0;
+    const glm::dvec3 q1 = b1 - a0;
+    const glm::dvec3 q2 = b2 - a0;
+
+    // Check degeneracy (scale-invariant) and compute unit plane normals.
+    const glm::dvec3 eA0 = p1;
+    const glm::dvec3 eA1 = p2 - p1;
+    const glm::dvec3 eA2 = -p2;
+    const double scaleA2 = (std::max)({ glm::dot(eA0, eA0), glm::dot(eA1, eA1), glm::dot(eA2, eA2) });
+    const glm::dvec3 Na = glm::cross(p1, p2);
+    const double naLen2 = glm::dot(Na, Na);
+    if (scaleA2 <= 0.0 || naLen2 <= 1e-24 * scaleA2 * scaleA2) {
+        return false;
+    }
+
+    const glm::dvec3 eB0 = q1 - q0;
+    const glm::dvec3 eB1 = q2 - q1;
+    const glm::dvec3 eB2 = q0 - q2;
+    const double scaleB2 = (std::max)({ glm::dot(eB0, eB0), glm::dot(eB1, eB1), glm::dot(eB2, eB2) });
+    const glm::dvec3 Nb = glm::cross(eB0, q2 - q0);
+    const double nbLen2 = glm::dot(Nb, Nb);
+    if (scaleB2 <= 0.0 || nbLen2 <= 1e-24 * scaleB2 * scaleB2) {
+        return false;
+    }
+
+    const glm::dvec3 na = Na / std::sqrt(naLen2);
+    const glm::dvec3 nb = Nb / std::sqrt(nbLen2);
+    const double scale = (std::max)(std::sqrt(scaleA2), std::sqrt(scaleB2));
+    const double eps = 1e-9 * scale;
+
+    // Signed distances from triangle A vertices to plane B.
+    double da0 = glm::dot(nb, p0 - q0);
+    double da1 = glm::dot(nb, p1 - q0);
+    double da2 = glm::dot(nb, p2 - q0);
+    if ((std::max)({ da0, da1, da2 }) < -eps) return false;
+    if ((std::min)({ da0, da1, da2 }) >  eps) return false;
+
+    // Signed distances from triangle B vertices to plane A (p0 is at origin).
+    double db0 = glm::dot(na, q0);
+    double db1 = glm::dot(na, q1);
+    double db2 = glm::dot(na, q2);
+    if ((std::max)({ db0, db1, db2 }) < -eps) return false;
+    if ((std::min)({ db0, db1, db2 }) >  eps) return false;
+
+    if (std::fabs(da0) <= eps) da0 = 0.0;
+    if (std::fabs(da1) <= eps) da1 = 0.0;
+    if (std::fabs(da2) <= eps) da2 = 0.0;
+    if (std::fabs(db0) <= eps) db0 = 0.0;
+    if (std::fabs(db1) <= eps) db1 = 0.0;
+    if (std::fabs(db2) <= eps) db2 = 0.0;
+
+    const glm::dvec3 D = glm::cross(na, nb);
+    const double dLen = glm::length(D);
+
+    const bool coplanarA = (da0 == 0.0 && da1 == 0.0 && da2 == 0.0);
+    const bool coplanarB = (db0 == 0.0 && db1 == 0.0 && db2 == 0.0);
+    if (unlikely(coplanarA || coplanarB || dLen <= 1e-9)) {
+        // If planes are nearly parallel but separated, they do not intersect.
+        if (!coplanarA && !coplanarB &&
+            (std::fabs(da0) > 2.0 * eps || std::fabs(da1) > 2.0 * eps || std::fabs(da2) > 2.0 * eps)) {
+            return false;
+        }
+        const unsigned int dz = static_cast<unsigned int>(maxDim(na));
+        const unsigned int dx = (dz + 1) % 3;
+        const unsigned int dy = (dx + 1) % 3;
+        const glm::dvec2 A0(p0[dx], p0[dy]);
+        const glm::dvec2 A1(p1[dx], p1[dy]);
+        const glm::dvec2 A2(p2[dx], p2[dy]);
+        const glm::dvec2 B0(q0[dx], q0[dy]);
+        const glm::dvec2 B1(q1[dx], q1[dy]);
+        const glm::dvec2 B2(q2[dx], q2[dy]);
+        return intersectTriangleTriangle(A0, A1, A2, B0, B1, B2);
+    }
+
+    const glm::dvec3 dir = D / dLen;
+    const double pa[3] = { glm::dot(dir, p0), glm::dot(dir, p1), glm::dot(dir, p2) };
+    const double pb[3] = { glm::dot(dir, q0), glm::dot(dir, q1), glm::dot(dir, q2) };
+    const double da[3] = { da0, da1, da2 };
+    const double db[3] = { db0, db1, db2 };
+
+    auto computeInterval = [](const double p[3], const double d[3], double& outMin, double& outMax) -> bool {
+        outMin = (std::numeric_limits<double>::max)();
+        outMax = -(std::numeric_limits<double>::max)();
+        bool valid = false;
+        auto expand = [&](double val) {
+            if (val < outMin) outMin = val;
+            if (val > outMax) outMax = val;
+            valid = true;
+        };
+        for (int i = 0; i < 3; ++i) {
+            const int j = (i + 1) % 3;
+            const double di = d[i];
+            const double dj = d[j];
+            if (di == 0.0 && dj == 0.0) {
+                expand(p[i]);
+                expand(p[j]);
+            } else if ((di <= 0.0 && dj >= 0.0) || (di >= 0.0 && dj <= 0.0)) {
+                const double t = di / (di - dj);
+                expand(p[i] + t * (p[j] - p[i]));
+            }
+        }
+        return valid;
+    };
+
+    double baMin, baMax, bbMin, bbMax;
+    if (!computeInterval(pa, da, baMin, baMax)) return false;
+    if (!computeInterval(pb, db, bbMin, bbMax)) return false;
+
+    return (baMin <= bbMax + eps) && (baMax >= bbMin - eps);
 }
 
 
@@ -446,75 +616,14 @@ static inline bool intersectTriangleTriangle (
     const glm::vec3& b1,
     const glm::vec3& b2
 ) {
-    const float eps = 1E-5f;
-
-    /* calculate triangle planes */
-    const glm::vec3 Na = cross(a1-a0,a2-a0);
-    const float     Ca = dot(Na,a0);
-    const glm::vec3 Nb = cross(b1-b0,b2-b0);
-    const float     Cb = dot(Nb,b0);
-
-    /* project triangle A onto plane B */
-    const float    da0 = dot(Nb,a0)-Cb;
-    const float    da1 = dot(Nb,a1)-Cb;
-    const float    da2 = dot(Nb,a2)-Cb;
-    if (std::max({da0,da1,da2}) < -eps) return false;
-    if (std::min({da0,da1,da2}) > +eps) return false;
-    //CSTAT(bvh_collide_prim_intersections4++);
-
-    /* project triangle B onto plane A */
-    const float db0 = dot(Na,b0)-Ca;
-    const float db1 = dot(Na,b1)-Ca;
-    const float db2 = dot(Na,b2)-Ca;
-    if (std::max({db0,db1,db2}) < -eps) return false;
-    if (std::min({db0,db1,db2}) > +eps) return false;
-    //CSTAT(bvh_collide_prim_intersections5++);
-
-    if (unlikely
-            // coplanar
-            (
-                (
-                    std::fabs(da0) < eps &&
-                    std::fabs(da1) < eps &&
-                    std::fabs(da2) < eps
-                ) || (
-                    std::fabs(db0) < eps &&
-                    std::fabs(db1) < eps &&
-                    std::fabs(db2) < eps
-                )
-            )
-    ) {
-        const unsigned int dz = maxDim(Na);
-        const unsigned int dx = (dz+1)%3;
-        const unsigned int dy = (dx+1)%3;
-        const glm::vec2 A0(a0[dx],a0[dy]);
-        const glm::vec2 A1(a1[dx],a1[dy]);
-        const glm::vec2 A2(a2[dx],a2[dy]);
-        const glm::vec2 B0(b0[dx],b0[dy]);
-        const glm::vec2 B1(b1[dx],b1[dy]);
-        const glm::vec2 B2(b2[dx],b2[dy]);
-        return intersectTriangleTriangle(A0,A1,A2, B0,B1,B2);
-    }
-
-    const glm::vec3 D = cross(Na,Nb);
-    const float pa0 = dot(D,a0);
-    const float pa1 = dot(D,a1);
-    const float pa2 = dot(D,a2);
-    const float pb0 = dot(D,b0);
-    const float pb1 = dot(D,b1);
-    const float pb2 = dot(D,b2);
-
-    BoundingBox1D ba;
-    if (std::min(da0,da1) <= 0.0f && std::max(da0,da1) >= 0.0f && abs(da0-da1) > 0.0f) ba.expand(computePointOnSegment(pa0,pa1,da0,da1));
-    if (std::min(da1,da2) <= 0.0f && std::max(da1,da2) >= 0.0f && abs(da1-da2) > 0.0f) ba.expand(computePointOnSegment(pa1,pa2,da1,da2));
-    if (std::min(da2,da0) <= 0.0f && std::max(da2,da0) >= 0.0f && abs(da2-da0) > 0.0f) ba.expand(computePointOnSegment(pa2,pa0,da2,da0));
-
-    BoundingBox1D bb;
-    if (std::min(db0,db1) <= 0.0f && std::max(db0,db1) >= 0.0f && abs(db0-db1) > 0.0f) bb.expand(computePointOnSegment(pb0,pb1,db0,db1));
-    if (std::min(db1,db2) <= 0.0f && std::max(db1,db2) >= 0.0f && abs(db1-db2) > 0.0f) bb.expand(computePointOnSegment(pb1,pb2,db1,db2));
-    if (std::min(db2,db0) <= 0.0f && std::max(db2,db0) >= 0.0f && abs(db2-db0) > 0.0f) bb.expand(computePointOnSegment(pb2,pb0,db2,db0));
-
-    return ba.intersect(bb);
+    return intersectTriangleTriangle(
+        glm::dvec3(a0.x, a0.y, a0.z),
+        glm::dvec3(a1.x, a1.y, a1.z),
+        glm::dvec3(a2.x, a2.y, a2.z),
+        glm::dvec3(b0.x, b0.y, b0.z),
+        glm::dvec3(b1.x, b1.y, b1.z),
+        glm::dvec3(b2.x, b2.y, b2.z)
+    );
 }
 
 
@@ -528,13 +637,13 @@ static inline bool intersectTriangleTriangle (
     const MFloatVector& b2
 ) {
     return intersectTriangleTriangle(
-        glm::vec3(a0.x,a0.y,a0.z),
-        glm::vec3(a1.x,a1.y,a1.z),
-        glm::vec3(a2.x,a2.y,a2.z),
+        glm::dvec3(a0.x, a0.y, a0.z),
+        glm::dvec3(a1.x, a1.y, a1.z),
+        glm::dvec3(a2.x, a2.y, a2.z),
 
-        glm::vec3(b0.x,b0.y,b0.z),
-        glm::vec3(b1.x,b1.y,b1.z),
-        glm::vec3(b2.x,b2.y,b2.z)
+        glm::dvec3(b0.x, b0.y, b0.z),
+        glm::dvec3(b1.x, b1.y, b1.z),
+        glm::dvec3(b2.x, b2.y, b2.z)
     );
 }
 
@@ -549,14 +658,13 @@ static inline bool intersectTriangleTriangle (
     const MVector& b2
 ) {
     return intersectTriangleTriangle(
+        glm::dvec3(a0.x, a0.y, a0.z),
+        glm::dvec3(a1.x, a1.y, a1.z),
+        glm::dvec3(a2.x, a2.y, a2.z),
 
-        glm::vec3(a0.x,a0.y,a0.z),
-        glm::vec3(a1.x,a1.y,a1.z),
-        glm::vec3(a2.x,a2.y,a2.z),
-
-        glm::vec3(b0.x,b0.y,b0.z),
-        glm::vec3(b1.x,b1.y,b1.z),
-        glm::vec3(b2.x,b2.y,b2.z)
+        glm::dvec3(b0.x, b0.y, b0.z),
+        glm::dvec3(b1.x, b1.y, b1.z),
+        glm::dvec3(b2.x, b2.y, b2.z)
     );
 }
 
@@ -570,14 +678,13 @@ static inline bool intersectTriangleTriangle (
     const MPoint& b2
 ) {
     return intersectTriangleTriangle(
+        glm::dvec3(a0.x, a0.y, a0.z),
+        glm::dvec3(a1.x, a1.y, a1.z),
+        glm::dvec3(a2.x, a2.y, a2.z),
 
-        glm::vec3(a0.x,a0.y,a0.z),
-        glm::vec3(a1.x,a1.y,a1.z),
-        glm::vec3(a2.x,a2.y,a2.z),
-
-        glm::vec3(b0.x,b0.y,b0.z),
-        glm::vec3(b1.x,b1.y,b1.z),
-        glm::vec3(b2.x,b2.y,b2.z)
+        glm::dvec3(b0.x, b0.y, b0.z),
+        glm::dvec3(b1.x, b1.y, b1.z),
+        glm::dvec3(b2.x, b2.y, b2.z)
     );
 }
 
