@@ -1,11 +1,11 @@
 echo off
 setlocal
 
-SET MAYA_VERSION=2024
+SET MAYA_VERSION=2027
 SET BUILD="build\%MAYA_VERSION%"
 rem SET COMPILER=Visual Studio 15 2017 Win64
-SET COMPILER=Visual Studio 16 2019
-rem SET COMPILER=Visual Studio 17 2022
+rem SET COMPILER=Visual Studio 16 2019
+SET COMPILER=Visual Studio 17 2022
 
 
 SET PFX=%~dp0

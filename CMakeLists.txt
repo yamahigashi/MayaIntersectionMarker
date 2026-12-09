@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.5)
-project(MayaIntersectionMarker VERSION 0.0.1)
+project(MayaIntersectionMarker VERSION 1.2.0)
 
 add_definitions(-DPROJECT_VERSION="${PROJECT_VERSION}")
 

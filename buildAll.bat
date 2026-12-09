@@ -5,9 +5,11 @@ SET PFX=%~dp0
 SET EMBREE_DIR=%PFX%lib\embree
 SET GLM_DIR=%PFX%lib\glm
 rem SET COMPILER=Visual Studio 15 2017 Win64
-SET COMPILER=Visual Studio 16 2019
-rem SET COMPILER=Visual Studio 17 2022
+rem SET COMPILER=Visual Studio 16 2019
+SET COMPILER=Visual Studio 17 2022
 
+call :build_for_maya 2027
+call :build_for_maya 2026
 call :build_for_maya 2025
 call :build_for_maya 2024
 call :build_for_maya 2023
@@ -68,7 +70,7 @@ cd /d %PFX%\modules
 set zipfile=MayaIntersectionMarker.zip
 set source1=MayaIntersectionMarker
 set source2=MayaIntersectionMarker.mod
-PowerShell -Command "& {Compress-Archive -LiteralPath '%source1%', '%source2%' -DestinationPath '%zipfile%'}"
+PowerShell -Command "& {Compress-Archive -Force -LiteralPath '%source1%', '%source2%' -DestinationPath '%zipfile%'}"
 
 :eof
 echo Build process completed.
