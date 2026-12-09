@@ -19,7 +19,7 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Fetch GLM
         shell: bash
@@ -64,11 +64,11 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache Maya ${{ matrix.maya }} Devkit (include & lib)
         id: cache-devkit
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: deps/maya/Maya${{ matrix.maya }}
           key: maya-devkit-win64-${{ matrix.devkit_key }}
@@ -99,7 +99,7 @@ jobs:
 
       - name: Cache Embree ${{ env.EMBREE_VERSION }}
         id: cache-embree
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: deps/embree
           key: embree-win64-${{ env.EMBREE_VERSION }}
@@ -139,7 +139,7 @@ jobs:
           cmake --build "$ws\build\${{ matrix.maya }}" --config Release --target INSTALL --parallel
 
       - name: Upload Maya ${{ matrix.maya }} plugin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mll-${{ matrix.maya }}
           path: stage/MayaIntersectionMarker/plug-ins/win64/${{ matrix.maya }}/MayaIntersectionMarker.mll
@@ -150,17 +150,17 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all plugin artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: mll-*
           path: downloaded-mlls
 
       - name: Restore Embree ${{ env.EMBREE_VERSION }} cache
         id: cache-embree
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: deps/embree
           key: embree-win64-${{ env.EMBREE_VERSION }}
@@ -205,7 +205,7 @@ jobs:
             -DestinationPath "$ws\dist\MayaIntersectionMarker.zip"
 
       - name: Upload release zip artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MayaIntersectionMarker-win64
           path: dist/MayaIntersectionMarker.zip
