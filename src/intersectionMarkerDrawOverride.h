@@ -26,7 +26,6 @@
 #include <maya/MDrawRegistry.h>
 #include <maya/MPxDrawOverride.h>
 #include <maya/MUserData.h>
-#include <maya/MDrawContext.h>
 #include <maya/MHWGeometryUtilities.h>
 
 
