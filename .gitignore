@@ -25,6 +25,7 @@ sample_src/*
 
 # Fortran module files
 *.mod
+!/MayaIntersectionMarker.mod
 *.smod
 
 # Compiled Static libraries
