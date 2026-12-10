@@ -277,6 +277,51 @@ static void checkAllKernelsAgainstOracle(const std::string& sceneName, const Tes
 }
 
 int main() {
+    for (const double floorSize : {3.0, 1e6}) {
+        const double width = floorSize == 3.0 ? 2.0 : 1e-4;
+        const glm::dvec3 a0(0,0,0), a1(floorSize,0,0), a2(0,floorSize,0);
+        const glm::dvec3 b0(1,1,-width), b1(1,1,width), b2(1+width,1,0);
+        glm::dvec3 lo, hi;
+        bool hasSegment;
+        CHECK_EQ(intersectTriangleTriangleSegment(a0,a1,a2,b0,b1,b2,lo,hi,hasSegment), true, "piercing hit");
+        CHECK_EQ(hasSegment, true, "piercing segment");
+        if (hasSegment) {
+            const double endX = (std::min)(floorSize - 1, 1 + width);
+            CHECK_EQ(glm::length(lo - glm::dvec3(1,1,0)) < 1e-12, true, "lower endpoint");
+            CHECK_EQ(glm::length(hi - glm::dvec3(endX,1,0)) < 1e-12, true, "upper endpoint");
+            for (const auto& point : {lo, hi}) {
+                CHECK_EQ(std::fabs(point.z) < 1e-12 && std::fabs(point.y - 1) < 1e-12, true, "both planes");
+                CHECK_EQ(point.x >= 0 && point.y >= 0 && point.x + point.y <= floorSize, true, "inside floor");
+                CHECK_EQ(point.x >= 1 && point.x <= 1 + width, true, "inside piercing triangle");
+            }
+        }
+        const glm::dvec3 shift(0,0,2*width);
+        CHECK_EQ(intersectTriangleTriangleSegment(a0,a1,a2,b0+shift,b1+shift,b2+shift,lo,hi,hasSegment),
+                 false, "separated triangles");
+        CHECK_EQ(hasSegment, false, "no segment after miss");
+    }
+    {
+        TestMeshData floor, cutter;
+        floor.faces.push_back({{{MPoint(0,0,0), MPoint(4,0,0), MPoint(0,4,0)}}});
+        cutter.faces.push_back({{{MPoint(1,1,-1), MPoint(1,1,1), MPoint(2,1,0)},
+                                 {MPoint(1,1,-1), MPoint(1,1,1), MPoint(0,1,0)}}});
+        EmbreeKernel a, b;
+        MMatrix ident;
+        CHECK_EQ(a.update(MObject(&floor), ident) == MS::kSuccess, true, "floor update");
+        CHECK_EQ(b.update(MObject(&cutter), ident) == MS::kSuccess, true, "cutter update");
+        std::vector<int> facesA, facesB;
+        std::vector<glm::dvec3> lines;
+        CHECK_EQ(a.collide(b, facesA, facesB, &lines), true, "collect contour lines");
+        CHECK_EQ(facesA.size() == 1 && facesB.size() == 1, true, "unique faces with contours");
+        CHECK_EQ(lines.size(), 4u, "both segments on the same marked faces");
+        if (lines.size() == 4) {
+            std::sort(lines.begin(), lines.end(), [](const auto& l, const auto& r) { return l.x < r.x; });
+            const double x[] = {0, 1, 1, 2};
+            for (size_t i = 0; i < 4; ++i)
+                CHECK_EQ(glm::length(lines[i] - glm::dvec3(x[i],1,0)) < 1e-12, true, "collected endpoint");
+        }
+    }
+
     // ------------------------------------------------------------------------
     // 1. Narrow-phase unit counterexamples (src/utility.h vs oracle)
     // ------------------------------------------------------------------------

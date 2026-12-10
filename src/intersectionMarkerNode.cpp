@@ -62,6 +62,13 @@ MObject IntersectionMarkerNode::vertexChecksumA;
 MObject IntersectionMarkerNode::vertexChecksumB;
 MObject IntersectionMarkerNode::showMeshA;
 MObject IntersectionMarkerNode::showMeshB;
+MObject IntersectionMarkerNode::xrayMode;
+MObject IntersectionMarkerNode::colorA;
+MObject IntersectionMarkerNode::colorB;
+MObject IntersectionMarkerNode::opacity;
+MObject IntersectionMarkerNode::showContourLines;
+MObject IntersectionMarkerNode::contourColor;
+MObject IntersectionMarkerNode::contourLineWidth;
 MObject IntersectionMarkerNode::kernelType;
 MObject IntersectionMarkerNode::collisionMode;
 
@@ -215,6 +222,41 @@ MStatus IntersectionMarkerNode::initialize()
     status = addAttribute(showMeshB);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
+    xrayMode = nAttr.create("xrayMode", "xr", MFnNumericData::kBoolean, false, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(xrayMode));
+
+    colorA = nAttr.createColor("colorA", "ca", &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setDefault(1.0f, 0.15f, 0.15f));
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(colorA));
+
+    colorB = nAttr.createColor("colorB", "cb", &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setDefault(1.0f, 0.45f, 0.05f));
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(colorB));
+
+    opacity = nAttr.create("opacity", "op", MFnNumericData::kFloat, 0.75f, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setMin(0));
+    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setMax(1));
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(opacity));
+
+    showContourLines = nAttr.create("showContourLines", "scl", MFnNumericData::kBoolean, true, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(showContourLines));
+
+    contourColor = nAttr.createColor("contourColor", "cc", &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setDefault(1.0f, 0.95f, 0.1f));
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(contourColor));
+
+    contourLineWidth = nAttr.create("contourLineWidth", "clw", MFnNumericData::kFloat, 2.0f, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setMin(0.5));
+    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setMax(10));
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(contourLineWidth));
+
     // Initialize Rest Intersected
     restIntersected = nAttr.create(REST_INTERSECTED, REST_INTERSECTED, MFnNumericData::kInt, -1);
     nAttr.setStorable(true);
@@ -311,6 +353,10 @@ MStatus IntersectionMarkerNode::initialize()
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(meshB, vertexChecksumB));
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(offsetMatrixA, vertexChecksumA));
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(offsetMatrixB, vertexChecksumB));
+    for (const MObject& attr : {xrayMode, colorA, colorB, opacity, showContourLines, contourColor, contourLineWidth}) {
+        CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(attr, vertexChecksumA));
+    }
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(showContourLines, outputIntersected));
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(showMeshA, vertexChecksumA));
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(showMeshB, vertexChecksumB));
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(kernelType, vertexChecksumA));
@@ -342,7 +388,7 @@ MStatus IntersectionMarkerNode::preEvaluation(
 ) {
     if (context.isNormal()) {
         MStatus status;
-        bool dirty = false;
+        bool dirty = evaluationNode.dirtyPlugExists(vertexChecksumA, &status);
         dirty = dirty || evaluationNode.dirtyPlugExists(meshA, &status);
         dirty = dirty || evaluationNode.dirtyPlugExists(meshB, &status);
         dirty = dirty || evaluationNode.dirtyPlugExists(smoothMeshA, &status);
@@ -380,6 +426,7 @@ MStatus IntersectionMarkerNode::postEvaluation(
     if (evalType != kLeaveDirty) {
         MStatus status;
         const bool dirty =
+            (evaluationNode.dirtyPlugExists(vertexChecksumA, &status) && status) ||
             (evaluationNode.dirtyPlugExists(meshA, &status) && status) ||
             (evaluationNode.dirtyPlugExists(meshB, &status) && status) ||
             (evaluationNode.dirtyPlugExists(smoothMeshA, &status) && status) ||
@@ -442,6 +489,10 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
     CHECK_MSTATUS_AND_RETURN_IT(status);
     const MMatrix offsetB = offsetBHandle.asMatrix();
     offsetBHandle.setClean();
+
+    MDataHandle contourHandle = dataBlock.inputValue(showContourLines, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    const bool collectLines = contourHandle.asBool();
 
     MDataHandle showMeshAHandle = dataBlock.inputValue(showMeshA, &status);
     CHECK_MSTATUS_AND_RETURN_IT(status);
@@ -522,6 +573,7 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 hitFacesA_.clear();
                 hitFacesB_.clear();
+                linePoints_.clear();
                 lastRenderCheckA_ = 0;
                 lastRenderCheckB_ = 0;
                 lastKernelType_ = kernelVal;
@@ -589,8 +641,7 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
     // Non-normal MDGContext (e.g. getAttr -time, background Cached Playback):
     // evaluate completely locally without mutating viewport state or persistent Embree scenes.
     if (!isNormalContext) {
-        std::vector<int> localFacesA;
-        std::vector<int> localFacesB;
+        CacheResultType res;
         uint64_t keyCheckA = stateHashA;
         uint64_t keyCheckB = stateHashB;
 
@@ -604,31 +655,23 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
 
             keyCheckA = hashCombine64(stateHashA, localA.topologyHash());
             keyCheckB = hashCombine64(stateHashB, localB.topologyHash());
-            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal };
-            CacheResultType res;
-            if (cache_.tryGet(key, res)) {
-                localFacesA = std::move(res.facesA);
-                localFacesB = std::move(res.facesB);
-            } else {
-                if (!localA.collide(localB, localFacesA, localFacesB)) {
+            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal, collectLines };
+            if (!cache_.tryGet(key, res)) {
+                if (!localA.collide(localB, res.facesA, res.facesB, collectLines ? &res.linePoints : nullptr)) {
                     return MStatus::kFailure;
                 }
-                cache_.put(key, CacheResultType{ localFacesA, localFacesB });
+                cache_.put(key, res);
             }
         } else {
-            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal };
-            CacheResultType res;
-            if (cache_.tryGet(key, res)) {
-                localFacesA = std::move(res.facesA);
-                localFacesB = std::move(res.facesB);
-            } else {
-                status = runNonEmbreeKernel(localFacesA, localFacesB);
+            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal, collectLines };
+            if (!cache_.tryGet(key, res)) {
+                status = runNonEmbreeKernel(res.facesA, res.facesB);
                 CHECK_MSTATUS_AND_RETURN_IT(status);
-                cache_.put(key, CacheResultType{ localFacesA, localFacesB });
+                cache_.put(key, res);
             }
         }
 
-        const bool intersected = !localFacesA.empty() || !localFacesB.empty();
+        const bool intersected = !res.facesA.empty() || !res.facesB.empty();
         writeOutputsAndClean(foldChecksum64(keyCheckA), foldChecksum64(keyCheckB), intersected);
         return MS::kSuccess;
     }
@@ -664,6 +707,7 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
 
         const uint64_t displayFlagsA =
             static_cast<uint64_t>(showA ? 1U : 0U) |
+            (static_cast<uint64_t>(collectLines) << 1) |
             (static_cast<uint64_t>(static_cast<uint16_t>(kernelVal)) << 8) |
             (static_cast<uint64_t>(static_cast<uint16_t>(modeVal)) << 24);
         renderCheckA = hashCombine64(keyCheckA, displayFlagsA);
@@ -676,26 +720,22 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
             lastCollisionMode_ == modeVal) {
             intersected = !hitFacesA_.empty() || !hitFacesB_.empty();
         } else {
-            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal };
+            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal, collectLines };
             CacheResultType res;
-            if (cache_.tryGet(key, res)) {
-                hitFacesA_ = std::move(res.facesA);
-                hitFacesB_ = std::move(res.facesB);
-            } else {
-                std::vector<int> newFacesA;
-                std::vector<int> newFacesB;
+            if (!cache_.tryGet(key, res)) {
                 if (kernelVal == 0) {
-                    if (!embreeA_->collide(*embreeB_, newFacesA, newFacesB)) {
+                    if (!embreeA_->collide(*embreeB_, res.facesA, res.facesB, collectLines ? &res.linePoints : nullptr)) {
                         return MStatus::kFailure;
                     }
                 } else {
-                    status = runNonEmbreeKernel(newFacesA, newFacesB);
+                    status = runNonEmbreeKernel(res.facesA, res.facesB);
                     CHECK_MSTATUS_AND_RETURN_IT(status);
                 }
-                cache_.put(key, CacheResultType{ newFacesA, newFacesB });
-                hitFacesA_ = std::move(newFacesA);
-                hitFacesB_ = std::move(newFacesB);
+                cache_.put(key, res);
             }
+            hitFacesA_ = std::move(res.facesA);
+            hitFacesB_ = std::move(res.facesB);
+            linePoints_ = std::move(res.linePoints);
 
             lastRenderCheckA_ = renderCheckA;
             lastRenderCheckB_ = renderCheckB;
@@ -902,7 +942,9 @@ bool IntersectionMarkerNode::hasIntersectedFaces(bool showA, bool showB) const
 bool IntersectionMarkerNode::buildDrawTrianglesFromEmbreeCache(
     bool showA,
     bool showB,
-    MPointArray& outTriangles
+    MPointArray& outTrianglesA,
+    MPointArray& outTrianglesB,
+    MPointArray& outLines
 ) const {
     std::lock_guard<std::mutex> lock(stateMutex_);
     if (lastKernelType_ != 0 || !embreeA_ || !embreeB_) {
@@ -910,10 +952,13 @@ bool IntersectionMarkerNode::buildDrawTrianglesFromEmbreeCache(
     }
 
     if (showA && !hitFacesA_.empty()) {
-        appendEmbreeCachedTriangles(*embreeA_, hitFacesA_, outTriangles);
+        appendEmbreeCachedTriangles(*embreeA_, hitFacesA_, outTrianglesA);
     }
     if (showB && !hitFacesB_.empty()) {
-        appendEmbreeCachedTriangles(*embreeB_, hitFacesB_, outTriangles);
+        appendEmbreeCachedTriangles(*embreeB_, hitFacesB_, outTrianglesB);
+    }
+    for (const auto& point : linePoints_) {
+        outLines.append(MPoint(point.x, point.y, point.z));
     }
     return true;
 }

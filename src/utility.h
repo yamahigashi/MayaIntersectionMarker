@@ -699,6 +699,56 @@ static inline bool intersectTriangleTriangle (
 }
 
 
+static inline bool intersectTriangleTriangleSegment(
+    const glm::dvec3& a0, const glm::dvec3& a1, const glm::dvec3& a2,
+    const glm::dvec3& b0, const glm::dvec3& b1, const glm::dvec3& b2,
+    glm::dvec3& outSeg0, glm::dvec3& outSeg1, bool& outHasSegment)
+{
+    outHasSegment = false;
+    if (!intersectTriangleTriangle(a0, a1, a2, b0, b1, b2)) return false;
+
+    const glm::dvec3 normalA = glm::cross(a1 - a0, a2 - a0);
+    const glm::dvec3 normalB = glm::cross(b1 - b0, b2 - b0);
+    const glm::dvec3 direction = glm::cross(normalA, normalB);
+    const int axis = maxDim(direction);
+    if (direction[axis] == 0.0) return true;
+
+    // Clip against the actual planes. The hit predicate also accepts near contacts.
+    auto slice = [axis](const glm::dvec3 (&v)[3], const glm::dvec3& origin,
+                        const glm::dvec3& normal, glm::dvec3& lo, glm::dvec3& hi) {
+        bool found = false;
+        double d[3];
+        for (int i = 0; i < 3; ++i) d[i] = glm::dot(normal, v[i] - origin);
+        for (int i = 0; i < 3; ++i) {
+            const int j = (i + 1) % 3;
+            glm::dvec3 point;
+            if (d[i] == 0.0) {
+                point = v[i];
+            } else if ((d[i] < 0 && d[j] > 0) || (d[i] > 0 && d[j] < 0)) {
+                const int nearer = std::fabs(d[i]) < std::fabs(d[j]) ? i : j;
+                const int farther = nearer == i ? j : i;
+                point = v[nearer] + (v[farther] - v[nearer]) * (d[nearer] / (d[nearer] - d[farther]));
+            } else {
+                continue;
+            }
+            if (!found || point[axis] < lo[axis]) lo = point;
+            if (!found || point[axis] > hi[axis]) hi = point;
+            found = true;
+        }
+        return found;
+    };
+
+    const glm::dvec3 a[] = {a0, a1, a2}, b[] = {b0, b1, b2};
+    glm::dvec3 loA, hiA, loB, hiB;
+    if (slice(a, b0, normalB, loA, hiA) && slice(b, a0, normalA, loB, hiB)) {
+        outSeg0 = loA[axis] > loB[axis] ? loA : loB;
+        outSeg1 = hiA[axis] < hiB[axis] ? hiA : hiB;
+        outHasSegment = outSeg1[axis] > outSeg0[axis];
+    }
+    return true;
+}
+
+
 static inline bool intersectTriangleTriangle (
     const glm::vec3& a0,
     const glm::vec3& a1,

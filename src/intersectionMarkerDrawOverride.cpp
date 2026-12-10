@@ -96,33 +96,69 @@ MUserData* IntersectionMarkerDrawOverride::prepareForDraw(
     status = node->getChecksumB(dummyCheckB);
     CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: getChecksumB failed");
 
+    auto readColor = [&](const MObject& attr, MColor& color) -> MStatus {
+        MStatus result;
+        MPlug plug = depNodeFn.findPlug(attr, false, &result);
+        CHECK_MSTATUS_AND_RETURN_IT(result);
+        for (unsigned int i = 0; i < 3; ++i) {
+            MPlug child = plug.child(i, &result);
+            CHECK_MSTATUS_AND_RETURN_IT(result);
+            color[i] = child.asFloat(&result);
+            CHECK_MSTATUS_AND_RETURN_IT(result);
+        }
+        return MS::kSuccess;
+    };
+    status = readColor(node->colorA, data->colorA);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: colorA read failed");
+    status = readColor(node->colorB, data->colorB);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: colorB read failed");
+    status = readColor(node->contourColor, data->contourColor);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: contourColor read failed");
+    MPlug opacityPlug = depNodeFn.findPlug(node->opacity, false, &status);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: opacity plug missing");
+    const float opacity = opacityPlug.asFloat(&status);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: opacity read failed");
+    MPlug contourLineWidthPlug = depNodeFn.findPlug(node->contourLineWidth, false, &status);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: contourLineWidth plug missing");
+    data->contourLineWidth = contourLineWidthPlug.asFloat(&status);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: contourLineWidth read failed");
+    MPlug xrayModePlug = depNodeFn.findPlug(node->xrayMode, false, &status);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: xrayMode plug missing");
+    data->xrayMode = xrayModePlug.asBool(&status);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: xrayMode read failed");
+    MPlug showContourLinesPlug = depNodeFn.findPlug(node->showContourLines, false, &status);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: showContourLines plug missing");
+    data->showContourLines = showContourLinesPlug.asBool(&status);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: showContourLines read failed");
+    data->colorA.a = opacity;
+    data->colorB.a = opacity;
+    data->contourColor.a = 1.0f;
+
     // Compare full 64-bit render checksums (thread-safe snapshot).
     uint64_t checkSumA = 0;
     uint64_t checkSumB = 0;
     node->getRenderChecksums(checkSumA, checkSumB);
-    if (hasPrevChecksum && checkSumA == prevChecksumA && checkSumB == prevChecksumB) {
+    if (data->hasPrevChecksum && checkSumA == data->prevChecksumA && checkSumB == data->prevChecksumB) {
         return data;
     }
 
-    data->triangles.clear();
+    data->trianglesA.clear();
+    data->trianglesB.clear();
     data->lines.clear();
 
-    hasPrevChecksum = true;
-    prevChecksumA = checkSumA;
-    prevChecksumB = checkSumB;
+    data->hasPrevChecksum = true;
+    data->prevChecksumA = checkSumA;
+    data->prevChecksumB = checkSumB;
 
     MPlug showMeshAPlug = depNodeFn.findPlug("showMeshA", false, &status);
     const bool showMeshA = status ? showMeshAPlug.asBool() : true;
     MPlug showMeshBPlug = depNodeFn.findPlug("showMeshB", false, &status);
     const bool showMeshB = status ? showMeshBPlug.asBool() : true;
 
-    // Zero-hit fast exit: skip all mesh queries when nothing intersects or both are hidden.
-    if (!node->hasIntersectedFaces(showMeshA, showMeshB)) {
+    if (node->buildDrawTrianglesFromEmbreeCache(showMeshA, showMeshB, data->trianglesA, data->trianglesB, data->lines)) {
         return data;
     }
-
-    // Fast path: reuse EmbreeKernel's cached world-space vertices & triangulation directly.
-    if (node->buildDrawTrianglesFromEmbreeCache(showMeshA, showMeshB, data->triangles)) {
+    if (!node->hasIntersectedFaces(showMeshA, showMeshB)) {
         return data;
     }
 
@@ -139,7 +175,7 @@ MUserData* IntersectionMarkerDrawOverride::prepareForDraw(
         if (status) {
             MMatrix outMatrixA;
             node->getOffsetMatrix(node->offsetMatrixA, outMatrixA);
-            addIntersectedVertices(meshAFn, data, facesA, outMatrixA);
+            addIntersectedVertices(meshAFn, data->trianglesA, facesA, outMatrixA);
         }
     }
 
@@ -151,7 +187,7 @@ MUserData* IntersectionMarkerDrawOverride::prepareForDraw(
         if (status) {
             MMatrix outMatrixB;
             node->getOffsetMatrix(node->offsetMatrixB, outMatrixB);
-            addIntersectedVertices(meshBFn, data, facesB, outMatrixB);
+            addIntersectedVertices(meshBFn, data->trianglesB, facesB, outMatrixB);
         }
     }
 
@@ -161,7 +197,7 @@ MUserData* IntersectionMarkerDrawOverride::prepareForDraw(
 
 MStatus IntersectionMarkerDrawOverride::addIntersectedVertices(
     const MFnMesh& meshFn,
-    IntersectionMarkerData* data,
+    MPointArray& triangles,
     const std::vector<int>& intersectedFaceIds,
     const MMatrix& offsetMatrix
 ) {
@@ -234,9 +270,9 @@ MStatus IntersectionMarkerDrawOverride::addIntersectedVertices(
                 worldNormal = MVector::zero;
             }
 
-            data->triangles.append(p0 + worldNormal);
-            data->triangles.append(p1 + worldNormal);
-            data->triangles.append(p2 + worldNormal);
+            triangles.append(p0 + worldNormal);
+            triangles.append(p1 + worldNormal);
+            triangles.append(p2 + worldNormal);
         }
     }
 
@@ -255,25 +291,27 @@ void IntersectionMarkerDrawOverride::addUIDrawables(
         return;
     }
 
-    const bool hasTris = markerData->triangles.length() > 0;
-    const bool hasLines = markerData->lines.length() > 0;
-    if (!hasTris && !hasLines) {
+    const bool hasLines = markerData->showContourLines && markerData->lines.length() > 0;
+    if (!markerData->trianglesA.length() && !markerData->trianglesB.length() && !hasLines) {
         return;
     }
 
     drawManager.beginDrawable(MHWRender::MUIDrawManager::kNonSelectable);
-    {
-        drawManager.setLineStyle(MHWRender::MUIDrawManager::kSolid);
-
-        if (hasTris) {
-            drawManager.setColor(MColor(1.0f, 0.0f, 0.0f));
-            drawManager.mesh(MHWRender::MUIDrawManager::kTriangles, markerData->triangles);
-        }
-
-        if (hasLines) {
-            drawManager.setColor(MColor(0.0f, 0.015f, 0.3764f));
-            drawManager.mesh(MHWRender::MUIDrawManager::kLines, markerData->lines);
-        }
+    if (markerData->xrayMode) drawManager.beginDrawInXray();
+    if (markerData->trianglesA.length()) {
+        drawManager.setColor(markerData->colorA);
+        drawManager.mesh(MHWRender::MUIDrawManager::kTriangles, markerData->trianglesA);
     }
+    if (markerData->trianglesB.length()) {
+        drawManager.setColor(markerData->colorB);
+        drawManager.mesh(MHWRender::MUIDrawManager::kTriangles, markerData->trianglesB);
+    }
+    if (hasLines) {
+        drawManager.setColor(markerData->contourColor);
+        drawManager.setLineStyle(MHWRender::MUIDrawManager::kSolid);
+        drawManager.setLineWidth(markerData->contourLineWidth);
+        drawManager.mesh(MHWRender::MUIDrawManager::kLines, markerData->lines);
+    }
+    if (markerData->xrayMode) drawManager.endDrawInXray();
     drawManager.endDrawable();
 }

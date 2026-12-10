@@ -61,12 +61,14 @@ struct CacheKeyType {
     uint64_t checkB;
     short kernelType;
     short collisionMode;
+    bool showContourLines;
 
     bool operator==(const CacheKeyType& other) const {
         return checkA == other.checkA &&
                checkB == other.checkB &&
                kernelType == other.kernelType &&
-               collisionMode == other.collisionMode;
+               collisionMode == other.collisionMode &&
+               showContourLines == other.showContourLines;
     }
 };
 
@@ -78,7 +80,7 @@ struct CacheKeyHash {
         const uint64_t packed =
             (static_cast<uint64_t>(static_cast<uint16_t>(k.kernelType)) << 16) |
             static_cast<uint64_t>(static_cast<uint16_t>(k.collisionMode));
-        h = hashCombine64(h, packed);
+        h = hashCombine64(h, packed | (static_cast<uint64_t>(k.showContourLines) << 32));
         return static_cast<std::size_t>(splitmix64(h));
     }
 };
@@ -88,6 +90,7 @@ struct CacheKeyHash {
 struct CacheResultType {
     std::vector<int> facesA;
     std::vector<int> facesB;
+    std::vector<glm::dvec3> linePoints;
 };
 
 
@@ -188,7 +191,7 @@ public:
     // Thread-safe render state accessors for IntersectionMarkerDrawOverride
                void     getRenderChecksums(uint64_t& outCheckA, uint64_t& outCheckB) const;
                bool     hasIntersectedFaces(bool showA, bool showB) const;
-               bool     buildDrawTrianglesFromEmbreeCache(bool showA, bool showB, MPointArray& outTriangles) const;
+               bool     buildDrawTrianglesFromEmbreeCache(bool showA, bool showB, MPointArray& outTrianglesA, MPointArray& outTrianglesB, MPointArray& outLines) const;
                void     copyIntersectedFaceIds(std::vector<int>& outFacesA, std::vector<int>& outFacesB) const;
 
              MPlug      meshAPlug() const { return MPlug(thisMObject(), meshA); }
@@ -207,6 +210,13 @@ public:
     static MObject      vertexChecksumB;
     static MObject      showMeshA;
     static MObject      showMeshB;
+    static MObject      xrayMode;
+    static MObject      colorA;
+    static MObject      colorB;
+    static MObject      opacity;
+    static MObject      showContourLines;
+    static MObject      contourColor;
+    static MObject      contourLineWidth;
     static MObject      kernelType;
     static MObject      collisionMode;
 
@@ -233,6 +243,7 @@ private:
     std::unique_ptr<EmbreeKernel> embreeB_;
     std::vector<int>    hitFacesA_;
     std::vector<int>    hitFacesB_;
+    std::vector<glm::dvec3> linePoints_;
     uint64_t            lastRenderCheckA_ = 0;
     uint64_t            lastRenderCheckB_ = 0;
     short               lastKernelType_ = -1;

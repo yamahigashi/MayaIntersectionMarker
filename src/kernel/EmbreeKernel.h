@@ -40,7 +40,8 @@ public:
     bool collide(
         const EmbreeKernel& other,
         std::vector<int>& outFacesA,
-        std::vector<int>& outFacesB
+        std::vector<int>& outFacesB,
+        std::vector<glm::dvec3>* outLinePoints = nullptr
     ) const;
 
     bool collide(
@@ -65,6 +66,7 @@ public:
 
 private:
     static void boundsFunc(const struct RTCBoundsFunctionArguments* args);
+    template<bool CollectLines>
     static void collideCallback(void* userPtr, struct RTCCollision* collisions, unsigned int num_collisions);
 
     RTCDevice device() const { return static_cast<RTCDevice>(deviceOwner_.get()); }

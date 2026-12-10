@@ -42,6 +42,16 @@ global proc AEintersectionMarkerTemplate(string $nodename)
             // editorTemplate -addControl "restIntersected";
         editorTemplate -endLayout;
         
+        editorTemplate -beginLayout "Visualization" -collapse 0;
+            editorTemplate -addControl "xrayMode";
+            editorTemplate -addControl "colorA";
+            editorTemplate -addControl "colorB";
+            editorTemplate -addControl "opacity";
+            editorTemplate -addControl "showContourLines";
+            editorTemplate -addControl "contourColor";
+            editorTemplate -addControl "contourLineWidth";
+        editorTemplate -endLayout;
+
         editorTemplate -beginLayout "Checksums" -collapse 0;
             editorTemplate -addControl "vertexChecksumA";
             editorTemplate -addControl "vertexChecksumB";

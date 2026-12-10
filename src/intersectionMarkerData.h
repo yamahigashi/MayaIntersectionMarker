@@ -4,6 +4,9 @@
 */
 #pragma once
 
+#include <cstdint>
+
+#include <maya/MColor.h>
 #include <maya/MUserData.h>
 #include <maya/MPointArray.h>
 
@@ -17,7 +20,16 @@ public:
 #endif
     ~IntersectionMarkerData() override = default;
 
-    // Flat batched draw arrays (1 drawManager.mesh call per primitive type)
-    MPointArray triangles;
+    MPointArray trianglesA;
+    MPointArray trianglesB;
     MPointArray lines;
+    MColor colorA;
+    MColor colorB;
+    MColor contourColor;
+    float contourLineWidth = 2.0f;
+    bool xrayMode = false;
+    bool showContourLines = true;
+    bool hasPrevChecksum = false;
+    uint64_t prevChecksumA = 0;
+    uint64_t prevChecksumB = 0;
 };

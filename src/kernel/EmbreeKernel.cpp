@@ -160,6 +160,9 @@ struct CollideContext {
     const EmbreeKernel* kernelB;
     std::atomic<uint8_t>* hitA;
     std::atomic<uint8_t>* hitB;
+    std::vector<glm::dvec3>* lines;
+    std::mutex lineMutex;
+    std::atomic<bool> failed{false};
 };
 
 } // namespace
@@ -207,6 +210,7 @@ void EmbreeKernel::boundsFunc(const struct RTCBoundsFunctionArguments* args)
     b->upper_z = roundUpToFloat(maxZ);
 }
 
+template<bool CollectLines>
 void EmbreeKernel::collideCallback(void* userPtr, struct RTCCollision* collisions, unsigned int num_collisions)
 {
     CollideContext* ctx = static_cast<CollideContext*>(userPtr);
@@ -221,7 +225,7 @@ void EmbreeKernel::collideCallback(void* userPtr, struct RTCCollision* collision
         const int faceA = kA->triToFaceId_[pA];
         const int faceB = kB->triToFaceId_[pB];
 
-        if (hitA[faceA].load(std::memory_order_relaxed) &&
+        if (!CollectLines && hitA[faceA].load(std::memory_order_relaxed) &&
             hitB[faceB].load(std::memory_order_relaxed)) {
             continue;
         }
@@ -235,7 +239,25 @@ void EmbreeKernel::collideCallback(void* userPtr, struct RTCCollision* collision
         const glm::dvec3& b1 = kB->worldVertices_[kB->triIndices_[baseB + 1]];
         const glm::dvec3& b2 = kB->worldVertices_[kB->triIndices_[baseB + 2]];
 
-        if (intersectTriangleTriangle(a0, a1, a2, b0, b1, b2)) {
+        bool hit;
+        if (CollectLines) {
+            glm::dvec3 start, end;
+            bool hasSegment;
+            hit = intersectTriangleTriangleSegment(a0, a1, a2, b0, b1, b2, start, end, hasSegment);
+            if (hasSegment) {
+                try {
+                    std::lock_guard<std::mutex> lock(ctx->lineMutex);
+                    ctx->lines->insert(ctx->lines->end(), {start, end});
+                } catch (...) {
+                    // Allocation errors must not unwind through rtcCollide.
+                    ctx->failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        } else {
+            hit = intersectTriangleTriangle(a0, a1, a2, b0, b1, b2);
+        }
+        if (hit) {
             hitA[faceA].store(1, std::memory_order_relaxed);
             hitB[faceB].store(1, std::memory_order_relaxed);
         }
@@ -448,9 +470,11 @@ MStatus EmbreeKernel::build(const MObject& meshObject, const MBoundingBox& /*bbo
 bool EmbreeKernel::collide(
     const EmbreeKernel& other,
     std::vector<int>& outFacesA,
-    std::vector<int>& outFacesB
+    std::vector<int>& outFacesB,
+    std::vector<glm::dvec3>* outLinePoints
 ) const
 {
+    if (outLinePoints) outLinePoints->clear();
     outFacesA.clear();
     outFacesB.clear();
 
@@ -476,10 +500,11 @@ bool EmbreeKernel::collide(
         hitB[static_cast<size_t>(i)].store(0, std::memory_order_relaxed);
     }
 
-    CollideContext ctx{ this, &other, hitA.get(), hitB.get() };
-    rtcCollide(scene_, other.scene_, EmbreeKernel::collideCallback, &ctx);
+    CollideContext ctx{ this, &other, hitA.get(), hitB.get(), outLinePoints, {} };
+    rtcCollide(scene_, other.scene_, outLinePoints ? collideCallback<true> : collideCallback<false>, &ctx);
 
-    if (rtcGetDeviceError(dev) != RTC_ERROR_NONE) {
+    if (rtcGetDeviceError(dev) != RTC_ERROR_NONE || ctx.failed.load(std::memory_order_relaxed)) {
+        if (outLinePoints) outLinePoints->clear();
         outFacesA.clear();
         outFacesB.clear();
         return false;

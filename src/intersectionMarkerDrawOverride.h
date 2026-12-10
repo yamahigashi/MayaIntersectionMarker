@@ -73,12 +73,9 @@ private:
 
     MStatus addIntersectedVertices(
         const MFnMesh& meshFn,
-        IntersectionMarkerData* data,
+        MPointArray& triangles,
         const std::vector<int>& intersectedFaceIds,
         const MMatrix& offsetMatrix
     );
 
-    bool hasPrevChecksum = false;
-    uint64_t prevChecksumA = 0;
-    uint64_t prevChecksumB = 0;
 };
