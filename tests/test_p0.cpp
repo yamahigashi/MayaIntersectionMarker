@@ -276,7 +276,57 @@ static void checkAllKernelsAgainstOracle(const std::string& sceneName, const Tes
     runKernel("Embree", std::make_unique<EmbreeKernel>(), std::make_unique<EmbreeKernel>());
 }
 
+static void testSelfIntersection() {
+    using IndexedFace = TestMeshData::IndexedFace;
+    auto triangle = [](int a, int b, int c) -> IndexedFace {
+        return {{a, b, c}, {{a, b, c}}};
+    };
+    MMatrix identity;
+    std::vector<int> hits;
+    std::vector<glm::dvec3> lines;
+
+    TestMeshData grid;
+    grid.indexed = TestMeshData::IndexedMesh{
+        {{0,0,0}, {1,0,0}, {2,0,0}, {0,1,0}, {1,1,0}, {2,1,0}},
+        {triangle(0,1,3), triangle(3,1,4), triangle(1,2,4), triangle(4,2,5)}
+    };
+    EmbreeKernel gridKernel;
+    CHECK_EQ(gridKernel.update(MObject(&grid), identity) == MS::kSuccess, true, "grid update");
+    CHECK_EQ(gridKernel.collideSelf(hits), true, "grid self collision");
+    CHECK_EQ(hits.empty(), true, "grid has no self intersections");
+
+    TestMeshData folded;
+    folded.indexed = TestMeshData::IndexedMesh{
+        {{0,0,0}, {4,0,0}, {0,4,0}, {1,1,-1}, {1,1,1}, {2,1,0}},
+        {triangle(0,1,2), triangle(2,3,4), triangle(3,4,5)}
+    };
+    EmbreeKernel foldedKernel;
+    CHECK_EQ(foldedKernel.update(MObject(&folded), identity) == MS::kSuccess, true, "folded mesh update");
+    const std::vector<int> expected{0, 2};
+    CHECK_EQ(foldedKernel.collideSelf(hits), true, "folded mesh face query");
+    CHECK_EQ(hits == expected, true, "only nonadjacent piercing faces");
+    CHECK_EQ(foldedKernel.collideSelf(hits, &lines), true, "folded mesh contour query");
+    CHECK_EQ(hits == expected, true, "contour query excludes vertex neighbors");
+    CHECK_EQ(lines.size(), 2u, "one piercing segment");
+    if (lines.size() == 2) {
+        if (lines[0].x > lines[1].x) std::swap(lines[0], lines[1]);
+        CHECK_EQ(glm::length(lines[0] - glm::dvec3(1,1,0)) < 1e-12, true, "piercing segment start");
+        CHECK_EQ(glm::length(lines[1] - glm::dvec3(2,1,0)) < 1e-12, true, "piercing segment end");
+    }
+
+    TestMeshData ngon;
+    ngon.indexed = TestMeshData::IndexedMesh{
+        folded.indexed->vertices,
+        {{{0,1,2,3,4,5}, {{0,1,2}, {0,2,3}, {0,3,5}, {3,4,5}}}}
+    };
+    EmbreeKernel ngonKernel;
+    CHECK_EQ(ngonKernel.update(MObject(&ngon), identity) == MS::kSuccess, true, "hexagon update");
+    CHECK_EQ(ngonKernel.collideSelf(hits, &lines), true, "hexagon self collision");
+    CHECK_EQ(hits.empty() && lines.empty(), true, "intra-polygon triangles excluded");
+}
+
 int main() {
+    testSelfIntersection();
     for (const double floorSize : {3.0, 1e6}) {
         const double width = floorSize == 3.0 ? 2.0 : 1e-4;
         const glm::dvec3 a0(0,0,0), a1(floorSize,0,0), a2(0,floorSize,0);

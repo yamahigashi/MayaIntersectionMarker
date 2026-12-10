@@ -36,6 +36,8 @@ global proc AEintersectionMarkerTemplate(string $nodename)
         //     editorTemplate -addControl "offsetMatrixB";
         // editorTemplate -endLayout;
 
+        editorTemplate -addControl "selfIntersection";
+
         editorTemplate -beginLayout "Display Options" -collapse 0;
             editorTemplate -addControl "showMeshA";
             editorTemplate -addControl "showMeshB";

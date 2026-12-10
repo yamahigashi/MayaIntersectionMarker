@@ -25,13 +25,15 @@ struct CacheKeyType {
     short kernelType;
     short collisionMode;
     bool showContourLines;
+    bool selfIntersection;
 
     bool operator==(const CacheKeyType& other) const {
         return checkA == other.checkA &&
                checkB == other.checkB &&
                kernelType == other.kernelType &&
                collisionMode == other.collisionMode &&
-               showContourLines == other.showContourLines;
+               showContourLines == other.showContourLines &&
+               selfIntersection == other.selfIntersection;
     }
 };
 
@@ -44,6 +46,7 @@ struct CacheKeyHash {
             (static_cast<uint64_t>(static_cast<uint16_t>(k.kernelType)) << 16) |
             static_cast<uint64_t>(static_cast<uint16_t>(k.collisionMode));
         h = hashCombine64(h, packed | (static_cast<uint64_t>(k.showContourLines) << 32));
+        h = hashCombine64(h, k.selfIntersection);
         return static_cast<std::size_t>(splitmix64(h));
     }
 };
@@ -100,15 +103,15 @@ public:
 int main() {
     CacheKeyHash hasher;
     // 1. Non-symmetric 64-bit hash check: (A, B) != (B, A) and upper-32-bit sensitivity
-    CacheKeyType kAB{0x123456789ABCDEF0ULL, 0x0FEDCBA987654321ULL, 0, 0, false};
-    CacheKeyType kBA{0x0FEDCBA987654321ULL, 0x123456789ABCDEF0ULL, 0, 0, false};
-    CacheKeyType kUpperDiff{0x923456789ABCDEF0ULL, 0x0FEDCBA987654321ULL, 0, 0, false};
+    CacheKeyType kAB{0x123456789ABCDEF0ULL, 0x0FEDCBA987654321ULL, 0, 0, false, false};
+    CacheKeyType kBA{0x0FEDCBA987654321ULL, 0x123456789ABCDEF0ULL, 0, 0, false, false};
+    CacheKeyType kUpperDiff{0x923456789ABCDEF0ULL, 0x0FEDCBA987654321ULL, 0, 0, false, false};
     REQUIRE(hasher(kAB) != hasher(kBA));
     REQUIRE(hasher(kAB) != hasher(kUpperDiff));
 
     // 2. kernelType & collisionMode differentiation + compact vector payload
-    CacheKeyType kOct{kAB.checkA, kAB.checkB, 1, 0, false};
-    CacheKeyType kK2K{kAB.checkA, kAB.checkB, 0, 1, false};
+    CacheKeyType kOct{kAB.checkA, kAB.checkB, 1, 0, false, false};
+    CacheKeyType kK2K{kAB.checkA, kAB.checkB, 0, 1, false, false};
     LRUCache<CacheKeyType, CacheResultType, CacheKeyHash> cache(16);
     cache.put(kAB, {{1, 4}, {2}});
     cache.put(kOct, {{3}, {4}});
@@ -117,6 +120,12 @@ int main() {
     CacheKeyType contours = kAB;
     contours.showContourLines = true;
     CacheResultType r;
+    CacheKeyType self = kAB;
+    self.selfIntersection = true;
+    REQUIRE(hasher(self) != hasher(kAB));
+    REQUIRE(!cache.tryGet(self, r));
+    cache.put(self, {{0, 2}, {}});
+    REQUIRE(cache.tryGet(self, r) && r.facesA.size() == 2 && r.facesB.empty());
     REQUIRE(!cache.tryGet(contours, r));
     cache.put(contours, {{7}, {8}});
     REQUIRE(cache.tryGet(contours, r) && r.facesA[0] == 7);
@@ -135,7 +144,7 @@ int main() {
                     static_cast<uint64_t>(i % 32) | (static_cast<uint64_t>(t) << 40),
                     static_cast<uint64_t>((i * 7 + t) % 32),
                     static_cast<short>(t % 3),
-                    static_cast<short>(i % 2), false
+                    static_cast<short>(i % 2), false, false
                 };
                 cache.put(k, {{i}, {t}});
                 CacheResultType out;

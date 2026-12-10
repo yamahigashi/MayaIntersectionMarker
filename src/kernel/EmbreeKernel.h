@@ -50,6 +50,8 @@ public:
         std::unordered_set<int>& outFacesB
     ) const;
 
+    bool collideSelf(std::vector<int>& outFaces, std::vector<glm::dvec3>* outLinePoints = nullptr) const;
+
     // SpatialDivisionKernel interface
     MStatus build(const MObject& meshObject, const MBoundingBox& bbox, const MMatrix& offsetMatrix) override;
     std::vector<TriangleData> intersectKernelTriangle(const TriangleData& triangle) const override;
@@ -66,7 +68,8 @@ public:
 
 private:
     static void boundsFunc(const struct RTCBoundsFunctionArguments* args);
-    template<bool CollectLines>
+    static void selfCollideCallback(void* userPtr, struct RTCCollision* collisions, unsigned int count);
+    template<bool CollectLines, bool Self = false>
     static void collideCallback(void* userPtr, struct RTCCollision* collisions, unsigned int num_collisions);
 
     RTCDevice device() const { return static_cast<RTCDevice>(deviceOwner_.get()); }

@@ -20,23 +20,35 @@ public:
     int numVertices(MStatus* st = nullptr) const {
         if (st) *st = mesh ? MS::kSuccess : MS::kFailure;
         if (!mesh) return 0;
+        if (mesh->indexed) return static_cast<int>(mesh->indexed->vertices.size());
         int n = 0;
         for (const auto& f : mesh->faces) n += (int)f.tris.size() * 3;
         return n;
     }
 
     int numPolygons() const {
-        return mesh ? (int)mesh->faces.size() : 0;
+        if (!mesh) return 0;
+        return static_cast<int>(mesh->indexed ? mesh->indexed->faces.size() : mesh->faces.size());
     }
 
     int numFaceVertices() const {
-        return numVertices();
+        if (!mesh || !mesh->indexed) return numVertices();
+        int count = 0;
+        for (const auto& face : mesh->indexed->faces) count += static_cast<int>(face.polygon.size());
+        return count;
     }
 
     MStatus getVertices(MIntArray& vertexCount, MIntArray& vertexList) const {
         vertexCount.data.clear();
         vertexList.data.clear();
         if (!mesh) return MS::kFailure;
+        if (mesh->indexed) {
+            for (const auto& face : mesh->indexed->faces) {
+                vertexCount.append(static_cast<int>(face.polygon.size()));
+                for (int index : face.polygon) vertexList.append(index);
+            }
+            return MS::kSuccess;
+        }
         int vIdx = 0;
         for (const auto& f : mesh->faces) {
             const int n = (int)f.tris.size() * 3;
@@ -52,6 +64,15 @@ public:
         triangleCounts.data.clear();
         triangleVertices.data.clear();
         if (!mesh) return MS::kFailure;
+        if (mesh->indexed) {
+            for (const auto& face : mesh->indexed->faces) {
+                triangleCounts.append(static_cast<int>(face.triangles.size()));
+                for (const auto& triangle : face.triangles) {
+                    for (int index : triangle) triangleVertices.append(index);
+                }
+            }
+            return MS::kSuccess;
+        }
         int vIdx = 0;
         for (const auto& f : mesh->faces) {
             triangleCounts.append((int)f.tris.size());
@@ -70,14 +91,12 @@ public:
             return nullptr;
         }
         flatRawPts.clear();
-        for (const auto& f : mesh->faces) {
-            for (const auto& t : f.tris) {
-                for (int i = 0; i < 3; ++i) {
-                    flatRawPts.push_back((float)t[i].x);
-                    flatRawPts.push_back((float)t[i].y);
-                    flatRawPts.push_back((float)t[i].z);
-                }
-            }
+        MPointArray points;
+        getPoints(points);
+        for (unsigned int i = 0; i < points.length(); ++i) {
+            flatRawPts.push_back(static_cast<float>(points[i].x));
+            flatRawPts.push_back(static_cast<float>(points[i].y));
+            flatRawPts.push_back(static_cast<float>(points[i].z));
         }
         if (st) *st = MS::kSuccess;
         return flatRawPts.empty() ? nullptr : flatRawPts.data();
@@ -86,6 +105,10 @@ public:
     MStatus getPoints(MPointArray& pts, MSpace::Space = MSpace::kObject) const {
         pts.clear();
         if (!mesh) return MS::kFailure;
+        if (mesh->indexed) {
+            for (const auto& point : mesh->indexed->vertices) pts.append(point);
+            return MS::kSuccess;
+        }
         for (const auto& f : mesh->faces) {
             for (const auto& t : f.tris) {
                 pts.append(t[0]);

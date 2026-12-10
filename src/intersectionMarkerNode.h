@@ -62,13 +62,15 @@ struct CacheKeyType {
     short kernelType;
     short collisionMode;
     bool showContourLines;
+    bool selfIntersection;
 
     bool operator==(const CacheKeyType& other) const {
         return checkA == other.checkA &&
                checkB == other.checkB &&
                kernelType == other.kernelType &&
                collisionMode == other.collisionMode &&
-               showContourLines == other.showContourLines;
+               showContourLines == other.showContourLines &&
+               selfIntersection == other.selfIntersection;
     }
 };
 
@@ -81,6 +83,7 @@ struct CacheKeyHash {
             (static_cast<uint64_t>(static_cast<uint16_t>(k.kernelType)) << 16) |
             static_cast<uint64_t>(static_cast<uint16_t>(k.collisionMode));
         h = hashCombine64(h, packed | (static_cast<uint64_t>(k.showContourLines) << 32));
+        h = hashCombine64(h, k.selfIntersection);
         return static_cast<std::size_t>(splitmix64(h));
     }
 };
@@ -214,6 +217,7 @@ public:
     static MObject      colorA;
     static MObject      colorB;
     static MObject      opacity;
+    static MObject      selfIntersection;
     static MObject      showContourLines;
     static MObject      contourColor;
     static MObject      contourLineWidth;

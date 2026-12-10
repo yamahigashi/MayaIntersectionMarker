@@ -38,6 +38,7 @@ private:
     MObject             xformNode;
     MDagModifier        dagMod_;
     MDGModifier         dgMod_;
+    bool                selfIntersection_ = false;
     bool                modifiersReady_;
     bool                undoable_;
 };

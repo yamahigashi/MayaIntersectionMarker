@@ -210,7 +210,7 @@ void EmbreeKernel::boundsFunc(const struct RTCBoundsFunctionArguments* args)
     b->upper_z = roundUpToFloat(maxZ);
 }
 
-template<bool CollectLines>
+template<bool CollectLines, bool Self>
 void EmbreeKernel::collideCallback(void* userPtr, struct RTCCollision* collisions, unsigned int num_collisions)
 {
     CollideContext* ctx = static_cast<CollideContext*>(userPtr);
@@ -222,16 +222,27 @@ void EmbreeKernel::collideCallback(void* userPtr, struct RTCCollision* collision
     for (unsigned int i = 0; i < num_collisions; ++i) {
         const unsigned int pA = collisions[i].primID0;
         const unsigned int pB = collisions[i].primID1;
+        if constexpr (Self) {
+            if (pA >= pB) continue;
+        }
         const int faceA = kA->triToFaceId_[pA];
         const int faceB = kB->triToFaceId_[pB];
 
+        const size_t baseA = static_cast<size_t>(pA) * 3;
+        const size_t baseB = static_cast<size_t>(pB) * 3;
+        if constexpr (Self) {
+            if (faceA == faceB) continue;
+            const auto* a = kA->triIndices_.data() + baseA;
+            const auto* b = kB->triIndices_.data() + baseB;
+            if (a[0] == b[0] || a[0] == b[1] || a[0] == b[2] ||
+                a[1] == b[0] || a[1] == b[1] || a[1] == b[2] ||
+                a[2] == b[0] || a[2] == b[1] || a[2] == b[2]) continue;
+        }
         if (!CollectLines && hitA[faceA].load(std::memory_order_relaxed) &&
             hitB[faceB].load(std::memory_order_relaxed)) {
             continue;
         }
 
-        const size_t baseA = static_cast<size_t>(pA) * 3;
-        const size_t baseB = static_cast<size_t>(pB) * 3;
         const glm::dvec3& a0 = kA->worldVertices_[kA->triIndices_[baseA + 0]];
         const glm::dvec3& a1 = kA->worldVertices_[kA->triIndices_[baseA + 1]];
         const glm::dvec3& a2 = kA->worldVertices_[kA->triIndices_[baseA + 2]];
@@ -465,6 +476,40 @@ MStatus EmbreeKernel::update(const MFnMesh& meshFn, const MMatrix& offsetMatrix,
 MStatus EmbreeKernel::build(const MObject& meshObject, const MBoundingBox& /*bbox*/, const MMatrix& offsetMatrix)
 {
     return update(meshObject, offsetMatrix);
+}
+
+void EmbreeKernel::selfCollideCallback(void* userPtr, RTCCollision* collisions, unsigned int count)
+{
+    if (static_cast<CollideContext*>(userPtr)->lines) {
+        collideCallback<true, true>(userPtr, collisions, count);
+    } else {
+        collideCallback<false, true>(userPtr, collisions, count);
+    }
+}
+
+bool EmbreeKernel::collideSelf(std::vector<int>& outFaces, std::vector<glm::dvec3>* outLinePoints) const
+{
+    outFaces.clear();
+    if (outLinePoints) outLinePoints->clear();
+    if (!scene_ || !geom_ || triToFaceId_.empty()) return true;
+
+    RTCDevice dev = device();
+    if (!dev) return false;
+    auto hit = std::make_unique<std::atomic<uint8_t>[]>(numPolygons_);
+    for (int face = 0; face < numPolygons_; ++face) {
+        hit[face].store(0, std::memory_order_relaxed);
+    }
+
+    CollideContext ctx{this, this, hit.get(), hit.get(), outLinePoints, {}};
+    rtcCollide(scene_, scene_, selfCollideCallback, &ctx);
+    if (rtcGetDeviceError(dev) != RTC_ERROR_NONE || ctx.failed.load(std::memory_order_relaxed)) {
+        if (outLinePoints) outLinePoints->clear();
+        return false;
+    }
+    for (int face = 0; face < numPolygons_; ++face) {
+        if (hit[face].load(std::memory_order_relaxed)) outFaces.push_back(face);
+    }
+    return true;
 }
 
 bool EmbreeKernel::collide(
