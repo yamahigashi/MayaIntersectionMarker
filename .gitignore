@@ -1,6 +1,7 @@
 build/*
 mayabuild_*/*
 .vscode/*
+.beads
 lib/*
 modules/*
 sample_src/*
