@@ -602,6 +602,30 @@ int main() {
             auto res = ekA.intersectKernelKernel(ekB);
             CHECK_EQ(res.first.empty() && res.second.empty(), true, "Embree empty K2K");
         }
+        {
+            TestMeshData moving, probe;
+            moving.faces.push_back({{{MPoint(0, 0, 0), MPoint(1, 0, 0), MPoint(0, 1, 0)}}});
+            probe.faces.push_back({{{MPoint(2, 0.2, -1), MPoint(2, 0.2, 1), MPoint(2.2, 0.2, 0)}}});
+            MMatrix identity;
+            EmbreeKernel movingKernel, probeKernel;
+            CHECK_EQ(probeKernel.update(MObject(&probe), identity) == MS::kSuccess, true, "Guard probe build");
+
+            auto checkFrame = [&](double width, uint64_t expectedBuilds) {
+                moving.faces[0].tris[0][1].x = width;
+                CHECK_EQ(movingKernel.update(MObject(&moving), identity) == MS::kSuccess, true, "Guard update");
+                CHECK_EQ(movingKernel.rebuildCount(), expectedBuilds, "Guard full rebuild count");
+                const auto expected = oracle::bruteForceMeshes(moving, probe);
+                std::vector<int> hitsA, hitsB;
+                CHECK_EQ(movingKernel.collide(probeKernel, hitsA, hitsB), true, "Guard collision");
+                CHECK_EQ(std::set<int>(hitsA.begin(), hitsA.end()) == expected.first, true, "Guard oracle A");
+                CHECK_EQ(std::set<int>(hitsB.begin(), hitsB.end()) == expected.second, true, "Guard oracle B");
+            };
+            checkFrame(1.0, 1);
+            checkFrame(1.01, 1);
+            checkFrame(6.0, 2);
+            checkFrame(6.01, 2);
+            checkFrame(1.0, 3);
+        }
         // Persistent EmbreeKernel Dynamic Refit test: non-intersecting -> intersecting -> non-intersecting -> topology change
         {
             TestMeshData meshA, meshB;

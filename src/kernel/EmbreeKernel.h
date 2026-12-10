@@ -59,6 +59,7 @@ public:
 
     int numPolygons() const { return numPolygons_; }
     size_t numTriangles() const { return triToFaceId_.size(); }
+    uint64_t rebuildCount() const { return rebuildCount_; }
     uint64_t topologyHash() const { return topologyHash_; }
     const std::vector<glm::dvec3>& worldVertices() const { return worldVertices_; }
     const std::vector<uint32_t>& triIndices() const { return triIndices_; }
@@ -86,6 +87,8 @@ private:
     uint64_t topologyHash_ = 0;
     uint64_t lastStateHash_ = 0;
 
+    double buildSurfaceArea_ = 0.0;
+    uint64_t rebuildCount_ = 0;
     MBoundingBox worldBounds_;
     std::vector<uint32_t> triIndices_;       // 3 vertex indices per triangle
     std::vector<int> triToFaceId_;           // polygon face ID per triangle

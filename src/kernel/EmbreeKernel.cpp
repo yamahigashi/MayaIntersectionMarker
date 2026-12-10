@@ -21,6 +21,15 @@
 
 namespace {
 
+double computeSurfaceArea(const MBoundingBox& box)
+{
+    const double w = box.width();
+    const double h = box.height();
+    const double d = box.depth();
+    return 2.0 * (w * h + h * d + d * w);
+}
+
+
 struct SharedEmbreeDeviceState {
     std::mutex mutex;
     std::weak_ptr<void> weakDevice;
@@ -455,17 +464,30 @@ MStatus EmbreeKernel::update(const MFnMesh& meshFn, const MMatrix& offsetMatrix,
     }
     worldBounds_ = MBoundingBox(MPoint(minX, minY, minZ), MPoint(maxX, maxY, maxZ));
 
-    // Commit geometry & scene: first time builds dynamic BVH, subsequent calls refit in-place
     if (geom_ && scene_) {
+        const double curArea = computeSurfaceArea(worldBounds_);
+        const bool degraded = !topologyChanged && (buildSurfaceArea_ > 1e-12
+            ? curArea > buildSurfaceArea_ * 4.0 || curArea < buildSurfaceArea_ * 0.25
+            : curArea > 1e-6);
+        if (degraded) {
+            rtcSetGeometryBuildQuality(geom_, RTC_BUILD_QUALITY_LOW);
+        }
         rtcCommitGeometry(geom_);
         if (rtcGetDeviceError(dev) != RTC_ERROR_NONE) {
-            lastStateHash_ = 0;
+            releaseScene();
             return MStatus::kFailure;
         }
         rtcCommitScene(scene_);
         if (rtcGetDeviceError(dev) != RTC_ERROR_NONE) {
-            lastStateHash_ = 0;
+            releaseScene();
             return MStatus::kFailure;
+        }
+        if (degraded) {
+            rtcSetGeometryBuildQuality(geom_, RTC_BUILD_QUALITY_REFIT);
+        }
+        if (topologyChanged || degraded) {
+            buildSurfaceArea_ = curArea;
+            ++rebuildCount_;
         }
     }
 

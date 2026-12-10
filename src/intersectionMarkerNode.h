@@ -230,6 +230,8 @@ public:
     static MObject      smoothLevelB;
 
     static MObject      outputIntersected;
+    static MObject      outIntersectedFacesA;
+    static MObject      outIntersectedFacesB;
 
     static MString      NODE_NAME;
     static MTypeId      NODE_ID;
