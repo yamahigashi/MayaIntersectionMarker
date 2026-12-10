@@ -15,6 +15,10 @@ Beads is the single source of truth for project tasks. Do not create markdown TO
   ```bash
   bd close <id> --reason="commit <sha>: <verification summary>"
   ```
+- **Field conventions (`description` / `notes` / `comments`)**:
+  - `description`: Fixed scope, goal, and acceptance criteria (update only when requirements change; never put progress logs here).
+  - `notes`: Living handoff snapshot (`bd update <id> --notes="..."`) kept concise (5–10 lines) with current design decisions, constraints, key files, and next step so another session can resume without scanning all comments.
+  - `comments`: Append-only chronological work log (`bd comments add <id> "..." --author "<role>/<model>"`, e.g., `impl/codex-astra-low`, `analyst/carbon-high`, `coordinator/neon-medium`) for findings, benchmark numbers, failed attempts, review critiques, and commit SHAs.
 - **Non-interactive rule**: Never run `bd edit` (opens an interactive editor). Always use `bd update` flags.
 
 ## Build & Verification
