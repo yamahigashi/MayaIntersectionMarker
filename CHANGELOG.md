@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-10
+
+### Added
+- **Self-intersection mode (`selfIntersection` / `si`)**: Single-mesh self-intersection detection via Embree `rtcCollide` with exact 1-ring shared-vertex and intra-polygon exclusion; works additively (union) when Mesh B / `extraMeshesB[]` are also connected. Selecting 1 mesh and running `intersectionMarker` enables `selfIntersection` automatically.
+- **1-to-N multi-mesh intersection (`extraMeshesB[]`)**: Backward-compatible compound array plug allowing one primary Mesh A (e.g., character body) to be checked against any number of B meshes in a single node (`intersectionMarker` now accepts 1 or more selected meshes).
+- **VP2 visualization controls**: Added `xrayMode` (`xr`), per-mesh `colorA` (`ca`) / `colorB` (`cb`, default pure red `(1, 0, 0)`), `opacity` (`op`, default `1.0`), and exact triangle-triangle intersection contour lines (`showContourLines`, `contourColor`, `contourLineWidth`), exposed in `AEintersectionMarkerTemplate.mel`.
+- **Pipeline QA output plugs**: Added sorted, deduplicated `outIntersectedFacesA` (`ofa`) and `outIntersectedFacesB` (`ofb`) `MFnIntArrayData` output plugs (supporting `getAttr -time` non-normal `MDGContext` queries).
+- **Embree Refit degradation guard**: Automatically triggers a full BVH rebuild when extreme non-rigid deformation expands/contracts the world AABB surface area beyond `4×` / `0.25×`.
+
+### Changed
+- **Performance (True BVH Refit + Fused Pass + Batched DrawOverride)**:
+  - Enabled true `RTC_BUILD_QUALITY_REFIT` on topology-unchanged deformations with `MFnMesh::getVertices()` connectivity hashing (avoiding per-frame Maya triangulation), stationary-mesh commit skip, and world-AABB disjoint early-out.
+  - Fused `getRawPoints()` 64-bit checksum and world-vertex transform into a single pass, and sharded contour line collection to eliminate mutex contention across TBB worker threads.
+  - Eliminated unconditional `outSmoothMesh` pull when `smoothMode == 0` (~55× faster cold frame on 80k×2 meshes: ~1,200 ms → ~22 ms; warm deforming 80k×2: ~5.4–6.1 ms, 80k single-mesh self-intersection: ~6.1 ms).
+  - Batched VP2 `DrawOverride` triangles into 1 draw call per mesh, reusing `EmbreeKernel` world-vertex cache directly, with `isAlwaysDirty = false`.
+
+### Fixed
+- **Geometry & Checksum (`src/utility.h`)**: Fixed `getVertexChecksum` sign-bit flip collision using `splitmix64` avalanche mixing (64-bit), and fixed cross-scale `intersectTriangleTriangle` false negative/positive by requiring parallel normals before entering the 2D coplanar branch.
+- **Embree & Topology (`src/kernel/EmbreeKernel.*`)**: Shared a single ref-counted `RTCDevice` across scenes (fixing cross-device `rtcCollide` contract violation), removed worker-thread `MGlobal::displayError` calls, and detected connectivity/edge-flip topology changes (`polyFlipEdge`).
+- **Node Thread Safety & DG Lifecycle (`src/intersectionMarkerNode.*`)**: Protected node state with `stateMutex_` and isolated non-normal `MDGContext` (Cached Playback / `getAttr -time`), moved `LRUCache` per-node with 64-bit topology-aware keys, restored `kUnknownParameter`, cleared stale hits on mesh disconnect, returned `kSuccess` on non-normal `postEvaluation`, and added `setDependentsDirty` + `extraMeshesB`/visual attribute dirty triggers.
+- **DrawOverride (`src/intersectionMarkerDrawOverride.*`)**: Overrode `transform()` to identity (fixing double-transform when moving the marker transform) and replaced object-space normal offset with world-space triangle normals.
+- **Command & Linux Menu (`src/intersectionMarkerCommand.*`, `scripts/userSetup.py`)**: Implemented full `redoIt()` / `undoIt()` with member modifiers and `setResult()`, and removed hardcoded `.mll` extension in `userSetup.py` for Linux compatibility.
+
 ## [1.2.0] - 2026-12-10
 
 ### Added

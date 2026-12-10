@@ -14,10 +14,10 @@ your workflow.
 
 ## Features
 
-* Automatic detection of mesh intersections
-* Real-time visualization of intersections in the viewport
-* Supports complex mesh geometries
-* User-friendly interface
+* Automatic pairwise, 1-to-N multi-mesh, and additive single-mesh self-intersection detection
+* Real-time VP2 visualization with X-Ray mode, per-mesh colors/opacity, and exact intersection contour lines
+* High-performance persistent Intel Embree 4 dynamic BVH Refit + `rtcCollide`
+* Pipeline QA output plugs (`outputIntersected`, `outIntersectedFacesA`, `outIntersectedFacesB`)
 
 ## Installation
 Follow the steps below to install the Maya Intersection Marker plugin:
@@ -46,7 +46,7 @@ Additionally, the Maya modules folder can be any location that has been configur
 ## Usage
 Using the Maya Intersection Marker plugin is straightforward:
 
-1. **Select Two Meshes:** In the Maya scene, select two meshes that you want to check for intersections.
+1. **Select Meshes:** Select 1 mesh (self-intersection), 2 meshes (pairwise), or 3+ meshes (1-to-N: first mesh vs. all remaining meshes).
 
 2. **Run the Command:** After selecting the meshes, execute the menu `Window > Intersection Marker`, or run the `intersectionMarker` command in the command line or script editor.
 <img src="https://raw.githubusercontent.com/yamahigashi/MayaIntersectionMarker/doc/doc/Menu.png" width="660">
@@ -117,9 +117,10 @@ Maya Intersection Markerは、アニメーション中のメッシュの交差�
 することが可能です。目視によるチェックの労力を削減し、ワークフローの効率向上を実現します。
 
 ## 特徴
-- メッシュの交差の自動検出
-- ビューポートでの交差のリアルタイム可視化
-- 複雑なメッシュジオメトリのサポート
+- ペアワイズ・1 対 N マルチメッシュ・加算型自己交差の自動検出
+- VP2 ビューポートでのリアルタイム可視化（X-Ray 透視、メッシュ別色・透過度、厳密交差ライン表示）
+- 永続 Intel Embree 4 動的 BVH Refit + `rtcCollide` による高速処理
+- パイプライン QA 向け出力プラグ（`outputIntersected`, `outIntersectedFacesA`, `outIntersectedFacesB`）
 
 
 ## インストール
@@ -150,7 +151,7 @@ Maya Intersection Markerプラグインをインストールする手順は以�
 
 Maya Intersection Markerプラグインの使用は簡単です：
 
-1. **2つのメッシュを選択:** Mayaのシーンで、交差をチェックしたい2つのメッシュを選択します。
+1. **メッシュを選択:** 1 メッシュ（自己交差）、2 メッシュ（ペアワイズ）、または 3 メッシュ以上（1 対 N：先頭メッシュ vs 残り全メッシュ）を選択します。
 
 2. **コマンドを実行:** メッシュを選択した後、メニュー `Window > Intersection Marker` を実行するか、コマンドラインまたはスクリプトエディタで `intersectionMarker` コマンドを実行します。
 <img src="https://raw.githubusercontent.com/yamahigashi/MayaIntersectionMarker/doc/doc/Menu.png" width="660">
