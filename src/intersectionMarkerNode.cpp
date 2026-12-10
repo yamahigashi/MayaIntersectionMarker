@@ -260,15 +260,15 @@ MStatus IntersectionMarkerNode::initialize()
 
     colorA = nAttr.createColor("colorA", "ca", &status);
     CHECK_MSTATUS_AND_RETURN_IT(status);
-    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setDefault(1.0f, 0.15f, 0.15f));
+    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setDefault(1.0f, 0.0f, 0.0f));
     CHECK_MSTATUS_AND_RETURN_IT(addAttribute(colorA));
 
     colorB = nAttr.createColor("colorB", "cb", &status);
     CHECK_MSTATUS_AND_RETURN_IT(status);
-    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setDefault(1.0f, 0.45f, 0.05f));
+    CHECK_MSTATUS_AND_RETURN_IT(nAttr.setDefault(1.0f, 0.0f, 0.0f));
     CHECK_MSTATUS_AND_RETURN_IT(addAttribute(colorB));
 
-    opacity = nAttr.create("opacity", "op", MFnNumericData::kFloat, 0.75f, &status);
+    opacity = nAttr.create("opacity", "op", MFnNumericData::kFloat, 1.0f, &status);
     CHECK_MSTATUS_AND_RETURN_IT(status);
     CHECK_MSTATUS_AND_RETURN_IT(nAttr.setMin(0));
     CHECK_MSTATUS_AND_RETURN_IT(nAttr.setMax(1));

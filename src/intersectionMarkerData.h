@@ -23,9 +23,9 @@ public:
     MPointArray trianglesA;
     MPointArray trianglesB;
     MPointArray lines;
-    MColor colorA;
-    MColor colorB;
-    MColor contourColor;
+    MColor colorA{1.0f, 0.0f, 0.0f, 1.0f};
+    MColor colorB{1.0f, 0.0f, 0.0f, 1.0f};
+    MColor contourColor{1.0f, 0.95f, 0.1f, 1.0f};
     float contourLineWidth = 2.0f;
     bool xrayMode = false;
     bool showContourLines = true;
