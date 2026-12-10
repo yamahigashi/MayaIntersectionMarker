@@ -51,8 +51,8 @@ static inline double orient2d(const Vec2& a, const Vec2& b, const Vec2& c) {
 
 static inline bool onSegment2d(const Vec2& p, const Vec2& a, const Vec2& b, double eps) {
     if (std::fabs(orient2d(a, b, p)) > eps) return false;
-    return p.x >= std::min(a.x, b.x) - eps && p.x <= std::max(a.x, b.x) + eps &&
-           p.y >= std::min(a.y, b.y) - eps && p.y <= std::max(a.y, b.y) + eps;
+    return p.x >= (std::min)(a.x, b.x) - eps && p.x <= (std::max)(a.x, b.x) + eps &&
+           p.y >= (std::min)(a.y, b.y) - eps && p.y <= (std::max)(a.y, b.y) + eps;
 }
 
 static inline bool segmentsIntersect2d(const Vec2& a, const Vec2& b, const Vec2& c, const Vec2& d, double eps) {
@@ -142,7 +142,7 @@ static bool triTriIntersect(const MPoint& a0, const MPoint& a1, const MPoint& a2
     };
 
     auto maxEdge2 = [](const Vec3 t[3]) {
-        return std::max({ norm2(t[1] - t[0]), norm2(t[2] - t[1]), norm2(t[0] - t[2]) });
+        return (std::max)({ norm2(t[1] - t[0]), norm2(t[2] - t[1]), norm2(t[0] - t[2]) });
     };
     double sA2 = maxEdge2(A);
     double sB2 = maxEdge2(B);
@@ -151,14 +151,14 @@ static bool triTriIntersect(const MPoint& a0, const MPoint& a1, const MPoint& a2
     if (sA2 <= 0.0 || norm2(na) <= 1e-24 * sA2 * sA2) return false;
     if (sB2 <= 0.0 || norm2(nb) <= 1e-24 * sB2 * sB2) return false;
 
-    double scale = std::max(std::sqrt(sA2), std::sqrt(sB2));
+    double scale = (std::max)(std::sqrt(sA2), std::sqrt(sB2));
     Vec3 una = na * (1.0 / norm(na));
     Vec3 unb = nb * (1.0 / norm(nb));
 
     // Check coplanarity ONLY when normals are parallel
     double dLen = norm(cross(una, unb));
     if (dLen <= 1e-9) {
-        double coordScaleB = std::max({ std::sqrt(sB2), norm(B[0]), norm(B[1]), norm(B[2]) });
+        double coordScaleB = (std::max)({ std::sqrt(sB2), norm(B[0]), norm(B[1]), norm(B[2]) });
         double planeEps = 1e-12 * coordScaleB;
         double dB0 = std::fabs(dot(una, B[0]));
         double dB1 = std::fabs(dot(una, B[1]));
@@ -325,7 +325,48 @@ static void testSelfIntersection() {
     CHECK_EQ(hits.empty() && lines.empty(), true, "intra-polygon triangles excluded");
 }
 
+static void testFusedUpdateAndContours() {
+    TestMeshData floor, cutters;
+    floor.faces.push_back({{{MPoint(-0.0,0,0), MPoint(100,0,0), MPoint(0,100,0)}}});
+    for (int i = 1; i <= 65; ++i) {
+        cutters.faces.push_back({{{MPoint(i,1,-1), MPoint(i,1,1), MPoint(i,2,0)}}});
+    }
+    MMatrix matrix;
+    matrix[3][0] = -3;
+    MObject floorObject(&floor), cutterObject(&cutters);
+    EmbreeKernel a, b;
+    CHECK_EQ(a.update(floorObject, matrix) == MS::kSuccess, true, "fused triangle update");
+    CHECK_EQ(a.lastStateHash(), getVertexChecksum64(floorObject, matrix), "fused odd float count");
+    CHECK_EQ(a.commitCount(), 1u, "initial scene committed");
+    matrix[3][1] = -0.0;
+    CHECK_EQ(a.update(floorObject, matrix) == MS::kSuccess, true, "stationary fused update");
+    CHECK_EQ(a.commitCount(), 1u, "stationary scene skips commit");
+    matrix[3][0] = 3;
+    CHECK_EQ(a.update(floorObject, matrix) == MS::kSuccess, true, "translated fused update");
+    CHECK_EQ(a.commitCount(), 2u, "changed transform commits scene");
+    CHECK_EQ(a.lastStateHash(), getVertexChecksum64(floorObject, matrix), "translated fused hash");
+    CHECK_EQ(b.update(cutterObject, matrix) == MS::kSuccess, true, "contour cutters update");
+    std::vector<int> facesA, facesB;
+    std::vector<glm::dvec3> lines;
+    for (int query = 0; query < 2; ++query) {
+        CHECK_EQ(a.collide(b, facesA, facesB, &lines), true, "multi-batch contour query");
+        CHECK_EQ(lines.size(), 130u, "all contour pairs collected once per query");
+        std::set<double> positions;
+        bool paired = true;
+        for (size_t i = 1; i < lines.size(); i += 2) {
+            const auto& start = lines[i - 1];
+            const auto& end = lines[i];
+            paired &= start.x == end.x && start.z == 0 && end.z == 0 &&
+                      (std::min)(start.y, end.y) == 1 && (std::max)(start.y, end.y) == 2;
+            positions.insert(start.x);
+        }
+        CHECK_EQ(paired, true, "worker buffers preserve segment endpoints");
+        CHECK_EQ(positions.size(), 65u, "each cutter contributes its own contour");
+    }
+}
+
 int main() {
+    testFusedUpdateAndContours();
     testSelfIntersection();
     for (const double floorSize : {3.0, 1e6}) {
         const double width = floorSize == 3.0 ? 2.0 : 1e-4;

@@ -10,6 +10,7 @@
 #include <maya/MIntArray.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -164,13 +166,43 @@ inline float roundUpToFloat(double v)
     return f;
 }
 
+struct alignas(64) LineShard {
+    std::mutex mutex;
+    std::vector<glm::dvec3> points;
+};
+
+struct LineCollector {
+    std::array<LineShard, 64> shards;
+
+    LineShard& workerShard()
+    {
+        static std::atomic<uint32_t> nextSlot{0};
+        thread_local const uint32_t slot = nextSlot.fetch_add(1, std::memory_order_relaxed);
+        return shards[slot % shards.size()];
+    }
+
+    bool merge(std::vector<glm::dvec3>& output) const
+    {
+        try {
+            size_t count = 0;
+            for (const auto& shard : shards) count += shard.points.size();
+            output.reserve(count);
+            for (const auto& shard : shards)
+                output.insert(output.end(), shard.points.begin(), shard.points.end());
+        } catch (...) {
+            output.clear();
+            return false;
+        }
+        return true;
+    }
+};
+
 struct CollideContext {
     const EmbreeKernel* kernelA;
     const EmbreeKernel* kernelB;
     std::atomic<uint8_t>* hitA;
     std::atomic<uint8_t>* hitB;
-    std::vector<glm::dvec3>* lines;
-    std::mutex lineMutex;
+    LineCollector* lines;
     std::atomic<bool> failed{false};
 };
 
@@ -228,6 +260,8 @@ void EmbreeKernel::collideCallback(void* userPtr, struct RTCCollision* collision
     std::atomic<uint8_t>* hitA = ctx->hitA;
     std::atomic<uint8_t>* hitB = ctx->hitB;
 
+    LineShard* shard = nullptr;
+    std::unique_lock<std::mutex> shardLock;
     for (unsigned int i = 0; i < num_collisions; ++i) {
         const unsigned int pA = collisions[i].primID0;
         const unsigned int pB = collisions[i].primID1;
@@ -260,14 +294,17 @@ void EmbreeKernel::collideCallback(void* userPtr, struct RTCCollision* collision
         const glm::dvec3& b2 = kB->worldVertices_[kB->triIndices_[baseB + 2]];
 
         bool hit;
-        if (CollectLines) {
+        if constexpr (CollectLines) {
             glm::dvec3 start, end;
             bool hasSegment;
             hit = intersectTriangleTriangleSegment(a0, a1, a2, b0, b1, b2, start, end, hasSegment);
             if (hasSegment) {
                 try {
-                    std::lock_guard<std::mutex> lock(ctx->lineMutex);
-                    ctx->lines->insert(ctx->lines->end(), {start, end});
+                    if (!shard) {
+                        shard = &ctx->lines->workerShard();
+                        shardLock = std::unique_lock<std::mutex>(shard->mutex);
+                    }
+                    shard->points.insert(shard->points.end(), {start, end});
                 } catch (...) {
                     // Allocation errors must not unwind through rtcCollide.
                     ctx->failed.store(true, std::memory_order_relaxed);
@@ -321,7 +358,7 @@ MStatus EmbreeKernel::update(const MFnMesh& meshFn, const MMatrix& offsetMatrix,
         numPolygons_ = curNumPolys;
         numFaceVertices_ = curNumFaceVerts;
         topologyHash_ = computeTopologyHash(curNumVerts, curNumPolys, curNumFaceVerts, emptyCounts, emptyVerts);
-        lastStateHash_ = stateHash;
+        lastStateHash_ = stateHash ? stateHash : getVertexChecksum64(meshFn, offsetMatrix);
         return MStatus::kSuccess;
     }
 
@@ -427,42 +464,46 @@ MStatus EmbreeKernel::update(const MFnMesh& meshFn, const MMatrix& offsetMatrix,
     const double m20 = offsetMatrix[2][0], m21 = offsetMatrix[2][1], m22 = offsetMatrix[2][2];
     const double m30 = offsetMatrix[3][0], m31 = offsetMatrix[3][1], m32 = offsetMatrix[3][2];
 
+    VertexChecksum64 checksum(curNumVerts, curNumPolys, curNumFaceVerts);
+    auto storeVertex = [&](size_t i, auto x, auto y, auto z) {
+        if (stateHash == 0) {
+            checksum.add(x);
+            checksum.add(y);
+            checksum.add(z);
+        }
+        const double wx = x * m00 + y * m10 + z * m20 + m30;
+        const double wy = x * m01 + y * m11 + z * m21 + m31;
+        const double wz = x * m02 + y * m12 + z * m22 + m32;
+        worldVertices_[static_cast<size_t>(i)] = glm::dvec3(wx, wy, wz);
+        minX = (std::min)(minX, wx);
+        minY = (std::min)(minY, wy);
+        minZ = (std::min)(minZ, wz);
+        maxX = (std::max)(maxX, wx);
+        maxY = (std::max)(maxY, wy);
+        maxZ = (std::max)(maxZ, wz);
+    };
+
     const float* rawPts = meshFn.getRawPoints(&status);
     if (status && rawPts) {
-        for (int i = 0; i < curNumVerts; ++i) {
-            const double x = static_cast<double>(rawPts[3 * i + 0]);
-            const double y = static_cast<double>(rawPts[3 * i + 1]);
-            const double z = static_cast<double>(rawPts[3 * i + 2]);
-            const double wx = x * m00 + y * m10 + z * m20 + m30;
-            const double wy = x * m01 + y * m11 + z * m21 + m31;
-            const double wz = x * m02 + y * m12 + z * m22 + m32;
-            worldVertices_[static_cast<size_t>(i)] = glm::dvec3(wx, wy, wz);
-            minX = (std::min)(minX, wx);
-            minY = (std::min)(minY, wy);
-            minZ = (std::min)(minZ, wz);
-            maxX = (std::max)(maxX, wx);
-            maxY = (std::max)(maxY, wy);
-            maxZ = (std::max)(maxZ, wz);
+        for (size_t i = 0; i < static_cast<size_t>(curNumVerts); ++i) {
+            storeVertex(i, rawPts[3 * i], rawPts[3 * i + 1], rawPts[3 * i + 2]);
         }
     } else {
         MPointArray pts;
         status = meshFn.getPoints(pts, MSpace::kObject);
-        CHECK_MSTATUS_AND_RETURN_IT(status);
-        for (int i = 0; i < curNumVerts; ++i) {
-            const MPoint& p = pts[static_cast<unsigned int>(i)];
-            const double wx = p.x * m00 + p.y * m10 + p.z * m20 + m30;
-            const double wy = p.x * m01 + p.y * m11 + p.z * m21 + m31;
-            const double wz = p.x * m02 + p.y * m12 + p.z * m22 + m32;
-            worldVertices_[static_cast<size_t>(i)] = glm::dvec3(wx, wy, wz);
-            minX = (std::min)(minX, wx);
-            minY = (std::min)(minY, wy);
-            minZ = (std::min)(minZ, wz);
-            maxX = (std::max)(maxX, wx);
-            maxY = (std::max)(maxY, wy);
-            maxZ = (std::max)(maxZ, wz);
+        if (!status || pts.length() != static_cast<unsigned int>(curNumVerts)) {
+            releaseScene();
+            return MStatus::kFailure;
+        }
+        for (unsigned int i = 0; i < pts.length(); ++i) {
+            const MPoint& p = pts[i];
+            storeVertex(i, p.x, p.y, p.z);
         }
     }
     worldBounds_ = MBoundingBox(MPoint(minX, minY, minZ), MPoint(maxX, maxY, maxZ));
+
+    const uint64_t computedStateHash = stateHash ? stateHash : checksum.finish(offsetMatrix);
+    if (!topologyChanged && computedStateHash == lastStateHash_) return MStatus::kSuccess;
 
     if (geom_ && scene_) {
         const double curArea = computeSurfaceArea(worldBounds_);
@@ -482,6 +523,7 @@ MStatus EmbreeKernel::update(const MFnMesh& meshFn, const MMatrix& offsetMatrix,
             releaseScene();
             return MStatus::kFailure;
         }
+        ++commitCount_;
         if (degraded) {
             rtcSetGeometryBuildQuality(geom_, RTC_BUILD_QUALITY_REFIT);
         }
@@ -491,7 +533,7 @@ MStatus EmbreeKernel::update(const MFnMesh& meshFn, const MMatrix& offsetMatrix,
         }
     }
 
-    lastStateHash_ = stateHash;
+    lastStateHash_ = computedStateHash;
     return MStatus::kSuccess;
 }
 
@@ -522,12 +564,15 @@ bool EmbreeKernel::collideSelf(std::vector<int>& outFaces, std::vector<glm::dvec
         hit[face].store(0, std::memory_order_relaxed);
     }
 
-    CollideContext ctx{this, this, hit.get(), hit.get(), outLinePoints, {}};
+    std::optional<LineCollector> collector;
+    if (outLinePoints) collector.emplace();
+    CollideContext ctx{this, this, hit.get(), hit.get(), collector ? &*collector : nullptr};
     rtcCollide(scene_, scene_, selfCollideCallback, &ctx);
     if (rtcGetDeviceError(dev) != RTC_ERROR_NONE || ctx.failed.load(std::memory_order_relaxed)) {
         if (outLinePoints) outLinePoints->clear();
         return false;
     }
+    if (collector && !collector->merge(*outLinePoints)) return false;
     for (int face = 0; face < numPolygons_; ++face) {
         if (hit[face].load(std::memory_order_relaxed)) outFaces.push_back(face);
     }
@@ -567,7 +612,9 @@ bool EmbreeKernel::collide(
         hitB[static_cast<size_t>(i)].store(0, std::memory_order_relaxed);
     }
 
-    CollideContext ctx{ this, &other, hitA.get(), hitB.get(), outLinePoints, {} };
+    std::optional<LineCollector> collector;
+    if (outLinePoints) collector.emplace();
+    CollideContext ctx{ this, &other, hitA.get(), hitB.get(), collector ? &*collector : nullptr };
     rtcCollide(scene_, other.scene_, outLinePoints ? collideCallback<true> : collideCallback<false>, &ctx);
 
     if (rtcGetDeviceError(dev) != RTC_ERROR_NONE || ctx.failed.load(std::memory_order_relaxed)) {
@@ -577,6 +624,7 @@ bool EmbreeKernel::collide(
         return false;
     }
 
+    if (collector && !collector->merge(*outLinePoints)) return false;
     for (int i = 0; i < numPolygons_; ++i) {
         if (hitA[static_cast<size_t>(i)].load(std::memory_order_relaxed)) {
             outFacesA.push_back(i);

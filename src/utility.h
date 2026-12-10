@@ -151,6 +151,53 @@ static inline uint64_t hashCombine64(uint64_t h, uint64_t v)
     return h;
 }
 
+class VertexChecksum64
+{
+public:
+    VertexChecksum64(int vertices, int polygons, int faceVertices, uint64_t topology = 0)
+    {
+        hash_ = hashCombine64(hash_, vertices);
+        hash_ = hashCombine64(hash_, polygons);
+        hash_ = hashCombine64(hash_, faceVertices);
+        if (topology) hash_ = hashCombine64(hash_, topology);
+    }
+
+    void add(float value)
+    {
+        if (value == 0.0f) value = 0.0f;
+        uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        if (hasLowWord_) {
+            hash_ = hashCombine64(hash_, lowWord_ | (static_cast<uint64_t>(bits) << 32));
+        } else {
+            lowWord_ = bits;
+        }
+        hasLowWord_ = !hasLowWord_;
+    }
+
+    void add(double value)
+    {
+        if (value == 0.0) value = 0.0;
+        uint64_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        hash_ = hashCombine64(hash_, bits);
+    }
+
+    uint64_t finish(const MMatrix& matrix)
+    {
+        if (hasLowWord_) hash_ = hashCombine64(hash_, lowWord_);
+        for (int row = 0; row < 4; ++row)
+            for (int column = 0; column < 4; ++column)
+                add(matrix[row][column]);
+        return splitmix64(hash_);
+    }
+
+private:
+    uint64_t hash_ = 0x243f6a8885a308d3ULL;
+    uint32_t lowWord_ = 0;
+    bool hasLowWord_ = false;
+};
+
 static inline uint64_t getVertexChecksum64(
     const MFnMesh& meshFn,
     const MMatrix& offsetMatrix,
@@ -165,65 +212,22 @@ static inline uint64_t getVertexChecksum64(
     const int numPolys = meshFn.numPolygons();
     const int numFaceVerts = meshFn.numFaceVertices();
 
-    uint64_t h = 0x243f6a8885a308d3ULL;
-    h = hashCombine64(h, static_cast<uint64_t>(numVerts));
-    h = hashCombine64(h, static_cast<uint64_t>(numPolys));
-    h = hashCombine64(h, static_cast<uint64_t>(numFaceVerts));
-    if (topologyHash != 0) {
-        h = hashCombine64(h, topologyHash);
-    }
-
+    VertexChecksum64 checksum(numVerts, numPolys, numFaceVerts, topologyHash);
     const float* rawPts = meshFn.getRawPoints(&status);
-    if (status && rawPts && numVerts > 0) {
-        const size_t numFloats = static_cast<size_t>(numVerts) * 3;
-        size_t i = 0;
-        for (; i + 1 < numFloats; i += 2) {
-            float f0 = rawPts[i];
-            float f1 = rawPts[i + 1];
-            if (f0 == 0.0f) f0 = 0.0f;
-            if (f1 == 0.0f) f1 = 0.0f;
-            uint32_t b0 = 0, b1 = 0;
-            std::memcpy(&b0, &f0, sizeof(uint32_t));
-            std::memcpy(&b1, &f1, sizeof(uint32_t));
-            const uint64_t word = static_cast<uint64_t>(b0) | (static_cast<uint64_t>(b1) << 32);
-            h = hashCombine64(h, word);
-        }
-        if (i < numFloats) {
-            float f0 = rawPts[i];
-            if (f0 == 0.0f) f0 = 0.0f;
-            uint32_t b0 = 0;
-            std::memcpy(&b0, &f0, sizeof(uint32_t));
-            h = hashCombine64(h, static_cast<uint64_t>(b0));
-        }
+    if (status && rawPts) {
+        for (size_t i = 0; i < static_cast<size_t>(numVerts) * 3; ++i)
+            checksum.add(rawPts[i]);
     } else if (numVerts > 0) {
         MPointArray points;
         if (meshFn.getPoints(points, MSpace::kObject)) {
             for (unsigned int i = 0; i < points.length(); ++i) {
-                double px = points[i].x == 0.0 ? 0.0 : points[i].x;
-                double py = points[i].y == 0.0 ? 0.0 : points[i].y;
-                double pz = points[i].z == 0.0 ? 0.0 : points[i].z;
-                uint64_t bx = 0, by = 0, bz = 0;
-                std::memcpy(&bx, &px, sizeof(uint64_t));
-                std::memcpy(&by, &py, sizeof(uint64_t));
-                std::memcpy(&bz, &pz, sizeof(uint64_t));
-                h = hashCombine64(h, bx);
-                h = hashCombine64(h, by);
-                h = hashCombine64(h, bz);
+                checksum.add(points[i].x);
+                checksum.add(points[i].y);
+                checksum.add(points[i].z);
             }
         }
     }
-
-    for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            double val = offsetMatrix[r][c];
-            if (val == 0.0) val = 0.0;
-            uint64_t bits = 0;
-            std::memcpy(&bits, &val, sizeof(uint64_t));
-            h = hashCombine64(h, bits);
-        }
-    }
-
-    return splitmix64(h);
+    return checksum.finish(offsetMatrix);
 }
 
 static inline uint64_t getVertexChecksum64(

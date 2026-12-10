@@ -662,7 +662,7 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
         MObject mesh;
         MMatrix offset;
         unsigned int logicalIndex;
-        uint64_t stateHash;
+        int smoothMode;
     };
     std::vector<ExtraMesh> extras;
     if (validA) {
@@ -685,7 +685,7 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
             const MMatrix offset = element.child(extraOffsetMatrixB).asMatrix();
             const unsigned int index = array.elementIndex(&status);
             CHECK_MSTATUS_AND_RETURN_IT(status);
-            extras.push_back({mesh, offset, index, hashCombine64(getVertexChecksum64(fn, offset), mode)});
+            extras.push_back({mesh, offset, index, mode});
         }
     }
 
@@ -746,10 +746,6 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
         return writeOutputsAndClean(0, 0, {}, {}, {});
     }
 
-    // Compute 64-bit geometry + transform checksums
-    const uint64_t stateHashA = hashCombine64(getVertexChecksum64(meshAFn, offsetA), static_cast<uint64_t>(smoothModeAVal));
-    const uint64_t stateHashB = !validB ? 0 : hashCombine64(getVertexChecksum64(meshBFn, offsetB), static_cast<uint64_t>(smoothModeBVal));
-
     // Helper for Octree / KDTree evaluation (pure local, no member mutation)
     auto runNonEmbreeKernel = [&](std::vector<int>& outA, std::vector<int>& outB) -> MStatus {
         outA.clear();
@@ -808,34 +804,38 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
     auto& b = isNormalContext ? embreeB_ : localB;
     auto& extraKernels = isNormalContext ? extraEmbreeB_ : localExtras;
     auto updateKernel = [](std::unique_ptr<EmbreeKernel>& kernel, MFnMesh& fn,
-                           const MMatrix& offset, uint64_t hash) {
+                           const MMatrix& offset) {
         if (!kernel) kernel = std::make_unique<EmbreeKernel>();
-        return kernel->update(fn, offset, hash);
+        return kernel->update(fn, offset);
     };
 
     const bool previouslyComputed = isNormalContext && hasComputed_;
     if (isNormalContext) hasComputed_ = false;
-    uint64_t checkA = stateHashA;
-    uint64_t checkB = stateHashB;
+    uint64_t checkA;
+    uint64_t checkB = 0;
     if (kernelVal == 0 || self || !extras.empty() || (validB && collectLines)) {
-        status = updateKernel(a, meshAFn, offsetA, stateHashA);
+        status = updateKernel(a, meshAFn, offsetA);
         CHECK_MSTATUS_AND_RETURN_IT(status);
-        checkA = hashCombine64(checkA, a->topologyHash());
+        checkA = hashCombine64(hashCombine64(a->lastStateHash(), smoothModeAVal), a->topologyHash());
+    } else {
+        checkA = hashCombine64(getVertexChecksum64(meshAFn, offsetA), smoothModeAVal);
     }
     if (validB && (kernelVal == 0 || collectLines)) {
-        status = updateKernel(b, meshBFn, offsetB, stateHashB);
+        status = updateKernel(b, meshBFn, offsetB);
         CHECK_MSTATUS_AND_RETURN_IT(status);
-        checkB = hashCombine64(checkB, b->topologyHash());
+        checkB = hashCombine64(hashCombine64(b->lastStateHash(), smoothModeBVal), b->topologyHash());
+    } else if (validB) {
+        checkB = hashCombine64(getVertexChecksum64(meshBFn, offsetB), smoothModeBVal);
     }
     extraKernels.resize(extras.size());
     for (size_t i = 0; i < extras.size(); ++i) {
         auto& extra = extras[i];
         MFnMesh fn(extra.mesh, &status);
         CHECK_MSTATUS_AND_RETURN_IT(status);
-        status = updateKernel(extraKernels[i], fn, extra.offset, extra.stateHash);
+        status = updateKernel(extraKernels[i], fn, extra.offset);
         CHECK_MSTATUS_AND_RETURN_IT(status);
         checkB = hashCombine64(checkB, extra.logicalIndex);
-        checkB = hashCombine64(checkB, extra.stateHash);
+        checkB = hashCombine64(checkB, hashCombine64(extraKernels[i]->lastStateHash(), extra.smoothMode));
         checkB = hashCombine64(checkB, extraKernels[i]->topologyHash());
     }
 
