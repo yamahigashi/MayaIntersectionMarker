@@ -186,6 +186,7 @@ public:
                             std::vector<int>& outFacesA,
                             std::vector<int>& outFacesB) const;
             MStatus     preEvaluation(const MDGContext& context, const MEvaluationNode& evaluationNode) override;
+            MStatus     setDependentsDirty(const MPlug& plug, MPlugArray& plugArray) override;
             MStatus     getInputDagMesh(const MObject inputAttr, MFnMesh &outMesh) const;
             MStatus     getOffsetMatrix(const MObject inputAttr, MMatrix &outMatrix) const;
             MStatus     getChecksumA(int &outChecksum) const;

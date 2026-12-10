@@ -434,34 +434,106 @@ MStatus IntersectionMarkerNode::initialize()
 }
 
 
+namespace {
+
+bool isDirtyEvaluationInput(const MEvaluationNode& evaluationNode)
+{
+    MStatus status;
+    const MObject attrs[] = {
+        IntersectionMarkerNode::vertexChecksumA,
+        IntersectionMarkerNode::vertexChecksumB,
+        IntersectionMarkerNode::meshA,
+        IntersectionMarkerNode::meshB,
+        IntersectionMarkerNode::smoothMeshA,
+        IntersectionMarkerNode::smoothMeshB,
+        IntersectionMarkerNode::offsetMatrixA,
+        IntersectionMarkerNode::offsetMatrixB,
+        IntersectionMarkerNode::extraMeshesB,
+        IntersectionMarkerNode::extraMeshB,
+        IntersectionMarkerNode::extraSmoothMeshB,
+        IntersectionMarkerNode::extraSmoothModeB,
+        IntersectionMarkerNode::extraSmoothLevelB,
+        IntersectionMarkerNode::extraOffsetMatrixB,
+        IntersectionMarkerNode::selfIntersection,
+        IntersectionMarkerNode::kernelType,
+        IntersectionMarkerNode::collisionMode,
+        IntersectionMarkerNode::showMeshA,
+        IntersectionMarkerNode::showMeshB,
+        IntersectionMarkerNode::smoothModeA,
+        IntersectionMarkerNode::smoothModeB,
+        IntersectionMarkerNode::smoothLevelA,
+        IntersectionMarkerNode::smoothLevelB,
+        IntersectionMarkerNode::xrayMode,
+        IntersectionMarkerNode::colorA,
+        IntersectionMarkerNode::colorB,
+        IntersectionMarkerNode::opacity,
+        IntersectionMarkerNode::showContourLines,
+        IntersectionMarkerNode::contourColor,
+        IntersectionMarkerNode::contourLineWidth,
+    };
+    for (const MObject& attr : attrs) {
+        if (evaluationNode.dirtyPlugExists(attr, &status) && status) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isVisualOrInputAttr(const MObject& attr)
+{
+    return attr == IntersectionMarkerNode::meshA ||
+           attr == IntersectionMarkerNode::meshB ||
+           attr == IntersectionMarkerNode::smoothMeshA ||
+           attr == IntersectionMarkerNode::smoothMeshB ||
+           attr == IntersectionMarkerNode::offsetMatrixA ||
+           attr == IntersectionMarkerNode::offsetMatrixB ||
+           attr == IntersectionMarkerNode::extraMeshesB ||
+           attr == IntersectionMarkerNode::extraMeshB ||
+           attr == IntersectionMarkerNode::extraSmoothMeshB ||
+           attr == IntersectionMarkerNode::extraSmoothModeB ||
+           attr == IntersectionMarkerNode::extraSmoothLevelB ||
+           attr == IntersectionMarkerNode::extraOffsetMatrixB ||
+           attr == IntersectionMarkerNode::selfIntersection ||
+           attr == IntersectionMarkerNode::kernelType ||
+           attr == IntersectionMarkerNode::collisionMode ||
+           attr == IntersectionMarkerNode::showMeshA ||
+           attr == IntersectionMarkerNode::showMeshB ||
+           attr == IntersectionMarkerNode::smoothModeA ||
+           attr == IntersectionMarkerNode::smoothModeB ||
+           attr == IntersectionMarkerNode::smoothLevelA ||
+           attr == IntersectionMarkerNode::smoothLevelB ||
+           attr == IntersectionMarkerNode::xrayMode ||
+           attr == IntersectionMarkerNode::colorA ||
+           attr == IntersectionMarkerNode::colorB ||
+           attr == IntersectionMarkerNode::opacity ||
+           attr == IntersectionMarkerNode::showContourLines ||
+           attr == IntersectionMarkerNode::contourColor ||
+           attr == IntersectionMarkerNode::contourLineWidth;
+}
+
+} // namespace
+
+
+MStatus IntersectionMarkerNode::setDependentsDirty(const MPlug& plug, MPlugArray& plugArray)
+{
+    const MObject attr = plug.attribute();
+    bool triggerDraw = isVisualOrInputAttr(attr);
+    if (!triggerDraw && plug.isChild()) {
+        triggerDraw = isVisualOrInputAttr(plug.parent().attribute());
+    }
+    if (triggerDraw) {
+        MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
+    }
+    return MPxLocatorNode::setDependentsDirty(plug, plugArray);
+}
+
+
 MStatus IntersectionMarkerNode::preEvaluation(
     const MDGContext& context,
     const MEvaluationNode& evaluationNode
 ) {
-    if (context.isNormal()) {
-        MStatus status;
-        bool dirty = evaluationNode.dirtyPlugExists(vertexChecksumA, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(vertexChecksumB, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(meshA, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(meshB, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(smoothMeshA, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(smoothMeshB, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(offsetMatrixA, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(offsetMatrixB, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(selfIntersection, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(kernelType, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(collisionMode, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(showMeshA, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(showMeshB, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(smoothModeA, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(smoothModeB, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(smoothLevelA, &status);
-        dirty = dirty || evaluationNode.dirtyPlugExists(smoothLevelB, &status);
-        CHECK_MSTATUS_AND_RETURN_IT(status);
-
-        if (dirty) {
-            MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
-        }
+    if (context.isNormal() && isDirtyEvaluationInput(evaluationNode)) {
+        MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
     }
     return MStatus::kSuccess;
 }
@@ -477,30 +549,8 @@ MStatus IntersectionMarkerNode::postEvaluation(
         return MStatus::kSuccess;
     }
 
-    if (evalType != kLeaveDirty) {
-        MStatus status;
-        const bool dirty =
-            (evaluationNode.dirtyPlugExists(vertexChecksumA, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(vertexChecksumB, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(meshA, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(meshB, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(smoothMeshA, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(smoothMeshB, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(offsetMatrixA, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(offsetMatrixB, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(selfIntersection, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(kernelType, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(collisionMode, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(showMeshA, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(showMeshB, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(smoothModeA, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(smoothModeB, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(smoothLevelA, &status) && status) ||
-            (evaluationNode.dirtyPlugExists(smoothLevelB, &status) && status);
-
-        if (dirty) {
-            MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
-        }
+    if (evalType != kLeaveDirty && isDirtyEvaluationInput(evaluationNode)) {
+        MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
     }
     return MStatus::kSuccess;
 }
