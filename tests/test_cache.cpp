@@ -1,18 +1,27 @@
-#include <cassert>
+#include <cstdint>
 #include <iostream>
 #include <list>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
-// Minimal stub headers to include the actual LRUCache / CacheKeyType / CacheKeyHash from src/intersectionMarkerNode.h
-// We test the exact definitions by extracting lines 45-150 or testing directly via a small check.
+static inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static inline uint64_t hashCombine64(uint64_t h, uint64_t v) {
+    h ^= splitmix64(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
 struct CacheKeyType {
-    int checkA;
-    int checkB;
+    uint64_t checkA;
+    uint64_t checkB;
     short kernelType;
     short collisionMode;
 
@@ -26,20 +35,20 @@ struct CacheKeyType {
 
 struct CacheKeyHash {
     std::size_t operator()(const CacheKeyType& k) const {
-        std::size_t seed = std::hash<int>{}(k.checkA);
-        auto combine = [&seed](std::size_t h) {
-            seed ^= h + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
-        };
-        combine(std::hash<int>{}(k.checkB));
-        combine(std::hash<short>{}(k.kernelType));
-        combine(std::hash<short>{}(k.collisionMode));
-        return seed;
+        uint64_t h = 0x243f6a8885a308d3ULL;
+        h = hashCombine64(h, k.checkA);
+        h = hashCombine64(h, k.checkB);
+        const uint64_t packed =
+            (static_cast<uint64_t>(static_cast<uint16_t>(k.kernelType)) << 16) |
+            static_cast<uint64_t>(static_cast<uint16_t>(k.collisionMode));
+        h = hashCombine64(h, packed);
+        return static_cast<std::size_t>(splitmix64(h));
     }
 };
 
 struct CacheResultType {
-    std::unordered_set<int> first;
-    std::unordered_set<int> second;
+    std::vector<int> facesA;
+    std::vector<int> facesB;
 };
 
 template <typename KeyType, typename ValueType, typename HashFunc>
@@ -50,7 +59,7 @@ private:
     std::list<std::pair<KeyType, ValueType>> list_;
     std::unordered_map<KeyType, typename std::list<std::pair<KeyType, ValueType>>::iterator, HashFunc> map_;
 public:
-    LRUCache(size_t max_size) : max_size_(max_size) {}
+    explicit LRUCache(size_t max_size) : max_size_(max_size) {}
     void put(const KeyType& key, const ValueType& value) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto iter = map_.find(key);
@@ -87,31 +96,39 @@ public:
 
 int main() {
     CacheKeyHash hasher;
-    // 1. Non-symmetric hash check: (A, B) != (B, A)
-    CacheKeyType kAB{12345, 67890, 0, 0};
-    CacheKeyType kBA{67890, 12345, 0, 0};
+    // 1. Non-symmetric 64-bit hash check: (A, B) != (B, A) and upper-32-bit sensitivity
+    CacheKeyType kAB{0x123456789ABCDEF0ULL, 0x0FEDCBA987654321ULL, 0, 0};
+    CacheKeyType kBA{0x0FEDCBA987654321ULL, 0x123456789ABCDEF0ULL, 0, 0};
+    CacheKeyType kUpperDiff{0x923456789ABCDEF0ULL, 0x0FEDCBA987654321ULL, 0, 0};
     REQUIRE(hasher(kAB) != hasher(kBA));
+    REQUIRE(hasher(kAB) != hasher(kUpperDiff));
 
-    // 2. kernelType & collisionMode differentiation
-    CacheKeyType kOct{12345, 67890, 1, 0};
-    CacheKeyType kK2K{12345, 67890, 0, 1};
+    // 2. kernelType & collisionMode differentiation + compact vector payload
+    CacheKeyType kOct{kAB.checkA, kAB.checkB, 1, 0};
+    CacheKeyType kK2K{kAB.checkA, kAB.checkB, 0, 1};
     LRUCache<CacheKeyType, CacheResultType, CacheKeyHash> cache(16);
-    cache.put(kAB, {{1}, {2}});
+    cache.put(kAB, {{1, 4}, {2}});
     cache.put(kOct, {{3}, {4}});
     cache.put(kK2K, {{5}, {6}});
 
     CacheResultType r;
-    REQUIRE(cache.tryGet(kAB, r) && r.first.count(1) == 1);
-    REQUIRE(cache.tryGet(kOct, r) && r.first.count(3) == 1);
-    REQUIRE(cache.tryGet(kK2K, r) && r.first.count(5) == 1);
+    REQUIRE(cache.tryGet(kAB, r) && r.facesA.size() == 2 && r.facesA[0] == 1 && r.facesB[0] == 2);
+    REQUIRE(cache.tryGet(kOct, r) && r.facesA.size() == 1 && r.facesA[0] == 3);
+    REQUIRE(cache.tryGet(kK2K, r) && r.facesA.size() == 1 && r.facesA[0] == 5);
     REQUIRE(!cache.tryGet(kBA, r));
+    REQUIRE(!cache.tryGet(kUpperDiff, r));
 
     // 3. Concurrent thread-safety stress test (4 threads x 1000 ops)
     std::vector<std::thread> threads;
     for (int t = 0; t < 4; ++t) {
         threads.emplace_back([&cache, t]() {
             for (int i = 0; i < 1000; ++i) {
-                CacheKeyType k{i % 32, (i * 7 + t) % 32, (short)(t % 3), (short)(i % 2)};
+                CacheKeyType k{
+                    static_cast<uint64_t>(i % 32) | (static_cast<uint64_t>(t) << 40),
+                    static_cast<uint64_t>((i * 7 + t) % 32),
+                    static_cast<short>(t % 3),
+                    static_cast<short>(i % 2)
+                };
                 cache.put(k, {{i}, {t}});
                 CacheResultType out;
                 cache.tryGet(k, out);

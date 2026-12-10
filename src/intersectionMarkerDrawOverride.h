@@ -7,14 +7,15 @@
 #include "SpatialDivisionKernel.h"
 #include "intersectionMarkerData.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
-#include <unordered_set>
 
 #include <maya/MGlobal.h>
 #include <maya/MDagPath.h>
 #include <maya/MDataHandle.h>
 #include <maya/MFnDependencyNode.h>
+#include <maya/MMatrix.h>
 #include <maya/MObject.h>
 #include <maya/MPlug.h>
 #include <maya/MString.h>
@@ -29,11 +30,9 @@
 #include <maya/MHWGeometryUtilities.h>
 
 
-
 class IntersectionMarkerDrawOverride : public MHWRender::MPxDrawOverride
 {
 public:
-
     static MHWRender::MPxDrawOverride* Creator(const MObject& obj)
     {
         return new IntersectionMarkerDrawOverride(obj);
@@ -41,6 +40,13 @@ public:
     ~IntersectionMarkerDrawOverride() override;
 
     MHWRender::DrawAPI supportedDrawAPIs() const override;
+
+    // Draw vertices are already in world space; return identity so moving/grouping
+    // the marker transform never double-transforms the overlay geometry.
+    MMatrix transform(const MDagPath& objPath, const MDagPath& cameraPath) const override
+    {
+        return MMatrix::identity;
+    }
 
     MUserData* prepareForDraw(
         const MDagPath& objPath,
@@ -55,32 +61,24 @@ public:
         const MUserData* data) override;
 
     bool hasUIDrawables() const override { return true; }
-    virtual bool isBounded(const MDagPath& objPath, const MDagPath& cameraPath) const override { return false; }
+    bool isBounded(const MDagPath& objPath, const MDagPath& cameraPath) const override { return false; }
 
 public:
     MObject     fNode;
     MCallbackId fModelEditorChangedCbId;
 
-protected:
 private:
-    IntersectionMarkerDrawOverride(const MObject& obj);
-    // class IntersectionMarkerData : public MUserData {...};
+    explicit IntersectionMarkerDrawOverride(const MObject& obj);
     static void OnModelEditorChanged(void *clientData);
-    MStatus addIntersectedVertices(
-            const MFnMesh& meshFn,
-            IntersectionMarkerData* data,
-            const std::unordered_set<int> &intersectedFaceIds,
-            const MMatrix& offsetMatrix
-    );
 
     MStatus addIntersectedVertices(
-            const MFnMesh& meshFn,
-            IntersectionMarkerData* data,
-            const std::vector<IntersectionMarkerData::FaceData> &intersectedFaces,
-            const MMatrix& offsetMatrix
+        const MFnMesh& meshFn,
+        IntersectionMarkerData* data,
+        const std::vector<int>& intersectedFaceIds,
+        const MMatrix& offsetMatrix
     );
 
     bool hasPrevChecksum = false;
-    int prevChecksumA = 0;
-    int prevChecksumB = 0;
+    uint64_t prevChecksumA = 0;
+    uint64_t prevChecksumB = 0;
 };

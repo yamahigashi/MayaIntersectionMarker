@@ -39,6 +39,12 @@ public:
     // and per-face atomic deduplication. Returns false on Embree API error.
     bool collide(
         const EmbreeKernel& other,
+        std::vector<int>& outFacesA,
+        std::vector<int>& outFacesB
+    ) const;
+
+    bool collide(
+        const EmbreeKernel& other,
         std::unordered_set<int>& outFacesA,
         std::unordered_set<int>& outFacesB
     ) const;

@@ -7,16 +7,17 @@
 #include "intersectionMarkerData.h"
 #include "intersectionMarkerDrawOverride.h"
 
-#include <omp.h>
+#include <cmath>
+#include <cstdint>
 #include <string>
-#include <unordered_set>
+#include <vector>
 
 #include <maya/MGlobal.h>
 #include <maya/MFnDependencyNode.h>
 #include <maya/MFnMesh.h>
 #include <maya/MDagPath.h>
-#include <maya/MItMeshPolygon.h>
 #include <maya/MEventMessage.h>
+#include <maya/MViewport2Renderer.h>
 
 
 #define CHECK_MSTATUS_AND_RETURN_DATA(errorMessage) \
@@ -29,7 +30,7 @@
 
 
 IntersectionMarkerDrawOverride::IntersectionMarkerDrawOverride(const MObject& obj)
-    : MHWRender::MPxDrawOverride(obj, NULL, /* isAlwaysDirty=*/true)
+    : MHWRender::MPxDrawOverride(obj, NULL, /* isAlwaysDirty= */ false)
     , fNode(obj)
 {
     fModelEditorChangedCbId = MEventMessage::addEventCallback(
@@ -51,8 +52,6 @@ IntersectionMarkerDrawOverride::~IntersectionMarkerDrawOverride()
 
 void IntersectionMarkerDrawOverride::OnModelEditorChanged(void *clientData)
 {
-    // Mark the node as being dirty so that it can update on display mode switch,
-    // e.g. between wireframe and shaded.
     IntersectionMarkerDrawOverride *ovr = static_cast<IntersectionMarkerDrawOverride*>(clientData);
     if (ovr) {
         MHWRender::MRenderer::setGeometryDrawDirty(ovr->fNode);
@@ -62,7 +61,6 @@ void IntersectionMarkerDrawOverride::OnModelEditorChanged(void *clientData)
 
 MHWRender::DrawAPI IntersectionMarkerDrawOverride::supportedDrawAPIs() const
 {
-    // return (MHWRender::kOpenGL | MHWRender::kDirectX11 | MHWRender::kOpenGLCoreProfile);
     return MHWRender::kAllDevices;
 }
 
@@ -82,72 +80,79 @@ MUserData* IntersectionMarkerDrawOverride::prepareForDraw(
     MObject drawNode = objPath.node(&status);
     CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: objPath.node is null");
 
-    // Get the IntersectionMarkerNode
     MFnDependencyNode depNodeFn(drawNode, &status);
     CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: depNodeFn is null");
 
-    // Get the node and mesh data
-    const IntersectionMarkerNode* node = (const IntersectionMarkerNode*)depNodeFn.userNode();
+    const IntersectionMarkerNode* node = static_cast<const IntersectionMarkerNode*>(depNodeFn.userNode());
     if (!node) {
         return data;
     }
 
-    int checkSumA;
-    int checkSumB;
-    status = node->getChecksumA(checkSumA);
+    // Trigger DG compute() if inputs are dirty.
+    int dummyCheckA = 0;
+    int dummyCheckB = 0;
+    status = node->getChecksumA(dummyCheckA);
     CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: getChecksumA failed");
-    status = node->getChecksumB(checkSumB);
+    status = node->getChecksumB(dummyCheckB);
     CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: getChecksumB failed");
+
+    // Compare full 64-bit render checksums (thread-safe snapshot).
+    uint64_t checkSumA = 0;
+    uint64_t checkSumB = 0;
+    node->getRenderChecksums(checkSumA, checkSumB);
     if (hasPrevChecksum && checkSumA == prevChecksumA && checkSumB == prevChecksumB) {
         return data;
     }
 
-    // Reset face data
-    data->faces.clear();
+    data->triangles.clear();
+    data->lines.clear();
 
     hasPrevChecksum = true;
     prevChecksumA = checkSumA;
     prevChecksumB = checkSumB;
 
-    MFnMesh meshAFn;
-    int smoothModeA;
-    status = node->getSmoothMode(node->smoothModeA, smoothModeA);
-    if( smoothModeA == 0 ) {
-        status = node->getInputDagMesh(node->meshA, meshAFn);
-    } else {
-        status = node->getInputDagMesh(node->smoothMeshA, meshAFn);
-    }
-    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: meshAFn is null");
-
-    MFnMesh meshBFn;
-    int smoothModeB;
-    status = node->getSmoothMode(node->smoothModeB, smoothModeB);
-    if( smoothModeB == 0 ) {
-        status = node->getInputDagMesh(node->meshB, meshBFn);
-    } else {
-        status = node->getInputDagMesh(node->smoothMeshB, meshBFn);
-    }
-    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: meshBFn is null");
-
-    // Get the offset matrix
-    MMatrix outMatrixA;
-    MMatrix outMatrixB;
-    node->getOffsetMatrix(node->offsetMatrixA, outMatrixA);
-    node->getOffsetMatrix(node->offsetMatrixB, outMatrixB);
-
     MPlug showMeshAPlug = depNodeFn.findPlug("showMeshA", false, &status);
-    bool showMeshA = showMeshAPlug.asBool();
+    const bool showMeshA = status ? showMeshAPlug.asBool() : true;
     MPlug showMeshBPlug = depNodeFn.findPlug("showMeshB", false, &status);
-    bool showMeshB = showMeshBPlug.asBool();
+    const bool showMeshB = status ? showMeshBPlug.asBool() : true;
 
-    if (showMeshA) {
-        addIntersectedVertices(meshAFn, data, node->intersectedFaceIdsA, outMatrixA);
-        // addIntersectedVertices(meshAFn, data, node->intersectedFacesA, outMatrixA);
+    // Zero-hit fast exit: skip all mesh queries when nothing intersects or both are hidden.
+    if (!node->hasIntersectedFaces(showMeshA, showMeshB)) {
+        return data;
     }
 
-    if (showMeshB) {
-        addIntersectedVertices(meshBFn, data, node->intersectedFaceIdsB, outMatrixB);
-        // addIntersectedVertices(meshBFn, data, node->intersectedFacesB, outMatrixB);
+    // Fast path: reuse EmbreeKernel's cached world-space vertices & triangulation directly.
+    if (node->buildDrawTrianglesFromEmbreeCache(showMeshA, showMeshB, data->triangles)) {
+        return data;
+    }
+
+    // Fallback path for Octree / KDTree kernels.
+    std::vector<int> facesA;
+    std::vector<int> facesB;
+    node->copyIntersectedFaceIds(facesA, facesB);
+
+    if (showMeshA && !facesA.empty()) {
+        int smoothModeA = 0;
+        node->getSmoothMode(node->smoothModeA, smoothModeA);
+        MFnMesh meshAFn;
+        status = node->getInputDagMesh(smoothModeA == 0 ? node->meshA : node->smoothMeshA, meshAFn);
+        if (status) {
+            MMatrix outMatrixA;
+            node->getOffsetMatrix(node->offsetMatrixA, outMatrixA);
+            addIntersectedVertices(meshAFn, data, facesA, outMatrixA);
+        }
+    }
+
+    if (showMeshB && !facesB.empty()) {
+        int smoothModeB = 0;
+        node->getSmoothMode(node->smoothModeB, smoothModeB);
+        MFnMesh meshBFn;
+        status = node->getInputDagMesh(smoothModeB == 0 ? node->meshB : node->smoothMeshB, meshBFn);
+        if (status) {
+            MMatrix outMatrixB;
+            node->getOffsetMatrix(node->offsetMatrixB, outMatrixB);
+            addIntersectedVertices(meshBFn, data, facesB, outMatrixB);
+        }
     }
 
     return data;
@@ -155,88 +160,89 @@ MUserData* IntersectionMarkerDrawOverride::prepareForDraw(
 
 
 MStatus IntersectionMarkerDrawOverride::addIntersectedVertices(
-        const MFnMesh& meshFn,
-        IntersectionMarkerData* data,
-        const std::unordered_set<int> &intersectedFaceIds,
-        const MMatrix &offsetMatrix
+    const MFnMesh& meshFn,
+    IntersectionMarkerData* data,
+    const std::vector<int>& intersectedFaceIds,
+    const MMatrix& offsetMatrix
 ) {
-    MStatus status;
+    if (intersectedFaceIds.empty()) {
+        return MStatus::kSuccess;
+    }
 
+    MStatus status;
+    const int numPolygons = meshFn.numPolygons(&status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    if (numPolygons <= 0) {
+        return MStatus::kSuccess;
+    }
+
+    MIntArray triangleCounts;
+    MIntArray triangleVertices;
+    MPointArray vertexPositions;
+
+    status = meshFn.getTriangles(triangleCounts, triangleVertices);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    status = meshFn.getPoints(vertexPositions, MSpace::kObject);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
-    MIntArray vertexIndices;
-    MPointArray vertices;
-
-
-    MIntArray triangleCounts;   // number of triangles in each face
-    MIntArray triangleVertices; // The triangle vertex Ids for each triangle
-    MIntArray triangleIndices;  // The index array for each triangle in face vertex space
-    MPointArray vertexPositions;
-    MVector normal;
-
-    int numPolygons = meshFn.numPolygons();
-    meshFn.getTriangles(triangleCounts, triangleVertices);
-    meshFn.getTriangleOffsets(triangleCounts, triangleIndices);
-    meshFn.getPoints(vertexPositions, MSpace::kObject);  // not having DAG path, so use object space
-
-    // Calculate the offset into the triangleVertices array for each polygon
-    MIntArray polygonTriangleOffsets(numPolygons, 0);
-    MIntArray polygonIndexOffsets(numPolygons, 0);
-    for (int polygonIndex = 1; polygonIndex < numPolygons; polygonIndex++) {
-        int previousTriangles = triangleCounts[polygonIndex - 1];
-        polygonTriangleOffsets[polygonIndex] = polygonTriangleOffsets[polygonIndex - 1] + previousTriangles * 3;
-        polygonIndexOffsets[polygonIndex] = polygonIndexOffsets[polygonIndex - 1] + previousTriangles;
+    if (static_cast<int>(triangleCounts.length()) < numPolygons) {
+        return MStatus::kFailure;
     }
 
-    for (const auto &faceId : intersectedFaceIds) {
-        if( faceId < 0 || faceId >= numPolygons ) {
-            MString message = "Face ID out of bounds: " + MString(std::to_string(faceId).c_str());
-            MGlobal::displayInfo(message);
+    std::vector<int> polygonTriangleOffsets(static_cast<size_t>(numPolygons), 0);
+    for (int polygonIndex = 1; polygonIndex < numPolygons; ++polygonIndex) {
+        const int previousTriangles = triangleCounts[static_cast<unsigned int>(polygonIndex - 1)];
+        polygonTriangleOffsets[static_cast<size_t>(polygonIndex)] =
+            polygonTriangleOffsets[static_cast<size_t>(polygonIndex - 1)] + previousTriangles * 3;
+    }
+
+    const unsigned int numVerts = vertexPositions.length();
+    const unsigned int numTriVerts = triangleVertices.length();
+
+    for (const int faceId : intersectedFaceIds) {
+        if (faceId < 0 || faceId >= numPolygons) {
             continue;
         }
-        TriangleData triangle;
-        int numTrianglesInPolygon = triangleCounts[faceId];
-        int triangleVerticesOffset = polygonTriangleOffsets[faceId];
-        int triangleIndicesOffset = polygonIndexOffsets[faceId];
+        const int numTrianglesInPolygon = triangleCounts[static_cast<unsigned int>(faceId)];
+        const int triangleVerticesOffset = polygonTriangleOffsets[static_cast<size_t>(faceId)];
 
-        CHECK_MSTATUS_AND_RETURN_IT(status);
-        IntersectionMarkerData::FaceData faceData;
-        meshFn.getPolygonNormal(faceId, normal);
-        for (int triangleIndex = 0; triangleIndex < numTrianglesInPolygon; triangleIndex++) {
-            // Get the vertex positions of each triangle
-            int vertexId0 = triangleVertices[triangleVerticesOffset + triangleIndex * 3 + 0];
-            int vertexId1 = triangleVertices[triangleVerticesOffset + triangleIndex * 3 + 1];
-            int vertexId2 = triangleVertices[triangleVerticesOffset + triangleIndex * 3 + 2];
-            MPoint p0 = vertexPositions[vertexId0] * offsetMatrix;
-            MPoint p1 = vertexPositions[vertexId1] * offsetMatrix;
-            MPoint p2 = vertexPositions[vertexId2] * offsetMatrix;
-            TriangleData triangle(faceId, triangleIndex, p0, p1, p2);
+        for (int triangleIndex = 0; triangleIndex < numTrianglesInPolygon; ++triangleIndex) {
+            const unsigned int idxBase = static_cast<unsigned int>(triangleVerticesOffset + triangleIndex * 3);
+            if (idxBase + 2 >= numTriVerts) {
+                continue;
+            }
+            const int vertexId0 = triangleVertices[idxBase + 0];
+            const int vertexId1 = triangleVertices[idxBase + 1];
+            const int vertexId2 = triangleVertices[idxBase + 2];
+            if (vertexId0 < 0 || vertexId1 < 0 || vertexId2 < 0 ||
+                static_cast<unsigned int>(vertexId0) >= numVerts ||
+                static_cast<unsigned int>(vertexId1) >= numVerts ||
+                static_cast<unsigned int>(vertexId2) >= numVerts) {
+                continue;
+            }
 
-            faceData.vertices.append(p0 + normal * 0.001);
-            faceData.vertices.append(p1 + normal * 0.001);
-            faceData.vertices.append(p2 + normal * 0.001);
+            const MPoint p0 = vertexPositions[static_cast<unsigned int>(vertexId0)] * offsetMatrix;
+            const MPoint p1 = vertexPositions[static_cast<unsigned int>(vertexId1)] * offsetMatrix;
+            const MPoint p2 = vertexPositions[static_cast<unsigned int>(vertexId2)] * offsetMatrix;
+
+            // Compute world-space unit normal so rotated/flipped meshes never offset inward.
+            MVector worldNormal = (p1 - p0) ^ (p2 - p0);
+            const double len = worldNormal.length();
+            if (len > 1e-12) {
+                worldNormal *= (0.001 / len);
+            } else {
+                worldNormal = MVector::zero;
+            }
+
+            data->triangles.append(p0 + worldNormal);
+            data->triangles.append(p1 + worldNormal);
+            data->triangles.append(p2 + worldNormal);
         }
-        data->faces.push_back(faceData);
     }
 
-    return status;
+    return MStatus::kSuccess;
 }
 
-
-// MStatus IntersectionMarkerDrawOverride::addIntersectedVertices(
-//         const MFnMesh& meshFn,
-//         IntersectionMarkerData* data,
-//         const std::vector<IntersectionMarkerData::FaceData> &intersectedFaces,
-//         const MMatrix &offsetMatrix
-// ) {
-//     MStatus status;
-// 
-//     for (const auto &faceData : intersectedFaces) {
-//         data->faces.push_back(faceData);
-//     }
-// 
-//     return status;
-// }
 
 void IntersectionMarkerDrawOverride::addUIDrawables(
     const MDagPath& objPath,
@@ -244,33 +250,30 @@ void IntersectionMarkerDrawOverride::addUIDrawables(
     const MHWRender::MFrameContext& frameContext,
     const MUserData* data)
 {
-    // cast the user data back to our to our struct
     const IntersectionMarkerData* markerData = dynamic_cast<const IntersectionMarkerData*>(data);
     if (!markerData) {
-        // MGlobal::displayInfo("addUIDrawables: markerData is null");
+        return;
+    }
+
+    const bool hasTris = markerData->triangles.length() > 0;
+    const bool hasLines = markerData->lines.length() > 0;
+    if (!hasTris && !hasLines) {
         return;
     }
 
     drawManager.beginDrawable(MHWRender::MUIDrawManager::kNonSelectable);
     {
-        // drawManager.setLineWidth(2.0f);
-        drawManager.setLineStyle(MUIDrawManager::kSolid);
+        drawManager.setLineStyle(MHWRender::MUIDrawManager::kSolid);
 
-        // for each face
-        for (const IntersectionMarkerData::FaceData& face : markerData->faces) {
-            // draw the face
-            if (face.vertices.length() > 0) {
-                drawManager.setColor(MColor(1.0f, 0.0f, 0.0f));
-                drawManager.mesh(MHWRender::MUIDrawManager::kTriangles, face.vertices);
-            }
+        if (hasTris) {
+            drawManager.setColor(MColor(1.0f, 0.0f, 0.0f));
+            drawManager.mesh(MHWRender::MUIDrawManager::kTriangles, markerData->triangles);
+        }
 
-            // draw the edges
-            if (face.edges.length() > 0) {
-                drawManager.setColor(MColor(0.0f, 0.015f, 0.3764f));
-                drawManager.mesh(MHWRender::MUIDrawManager::kLines, face.edges);
-            }
+        if (hasLines) {
+            drawManager.setColor(MColor(0.0f, 0.015f, 0.3764f));
+            drawManager.mesh(MHWRender::MUIDrawManager::kLines, markerData->lines);
         }
     }
     drawManager.endDrawable();
-
 }

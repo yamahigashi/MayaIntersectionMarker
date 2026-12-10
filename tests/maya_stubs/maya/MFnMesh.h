@@ -33,6 +33,21 @@ public:
         return numVertices();
     }
 
+    MStatus getVertices(MIntArray& vertexCount, MIntArray& vertexList) const {
+        vertexCount.data.clear();
+        vertexList.data.clear();
+        if (!mesh) return MS::kFailure;
+        int vIdx = 0;
+        for (const auto& f : mesh->faces) {
+            const int n = (int)f.tris.size() * 3;
+            vertexCount.append(n);
+            for (int k = 0; k < n; ++k) {
+                vertexList.append(vIdx++);
+            }
+        }
+        return MS::kSuccess;
+    }
+
     MStatus getTriangles(MIntArray& triangleCounts, MIntArray& triangleVertices) const {
         triangleCounts.data.clear();
         triangleVertices.data.clear();

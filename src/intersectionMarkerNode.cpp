@@ -12,12 +12,16 @@
 #include "kernel/EmbreeKernel.h"
 #include "kernel/OctreeKernel.h"
 
-#include <omp.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include <maya/MDagPath.h>
 #include <maya/MDataBlock.h>
+#include <maya/MDGContext.h>
 #include <maya/MFnData.h>
 #include <maya/MIntArray.h>
 #include <maya/MItMeshPolygon.h>
@@ -43,6 +47,7 @@
 
 // Viewport 2.0
 #include <maya/MPxDrawOverride.h>
+#include <maya/MViewport2Renderer.h>
 
 
 MObject IntersectionMarkerNode::meshA;
@@ -66,7 +71,77 @@ MObject IntersectionMarkerNode::smoothLevelA;
 MObject IntersectionMarkerNode::smoothLevelB;
 
 MObject IntersectionMarkerNode::outputIntersected;
-CacheType IntersectionMarkerNode::cache(CACHE_SIZE);
+
+namespace {
+
+inline int foldChecksum64(uint64_t h)
+{
+    return static_cast<int>(h ^ (h >> 32));
+}
+
+void appendEmbreeCachedTriangles(
+    const EmbreeKernel& kernel,
+    const std::vector<int>& hitFaces,
+    MPointArray& outTriangles
+) {
+    if (hitFaces.empty() || !kernel.hasGeometry()) {
+        return;
+    }
+
+    const int numPolys = kernel.numPolygons();
+    if (numPolys <= 0) {
+        return;
+    }
+
+    std::vector<uint8_t> hitMask(static_cast<size_t>(numPolys), 0);
+    for (int f : hitFaces) {
+        if (f >= 0 && f < numPolys) {
+            hitMask[static_cast<size_t>(f)] = 1;
+        }
+    }
+
+    const auto& verts = kernel.worldVertices();
+    const auto& indices = kernel.triIndices();
+    const auto& triToFace = kernel.triToFaceId();
+    const size_t numTris = triToFace.size();
+    const size_t numVerts = verts.size();
+
+    for (size_t t = 0; t < numTris; ++t) {
+        const int faceId = triToFace[t];
+        if (faceId < 0 || faceId >= numPolys || !hitMask[static_cast<size_t>(faceId)]) {
+            continue;
+        }
+
+        const size_t base = t * 3;
+        if (base + 2 >= indices.size()) {
+            continue;
+        }
+        const uint32_t i0 = indices[base + 0];
+        const uint32_t i1 = indices[base + 1];
+        const uint32_t i2 = indices[base + 2];
+        if (i0 >= numVerts || i1 >= numVerts || i2 >= numVerts) {
+            continue;
+        }
+
+        const glm::dvec3& v0 = verts[i0];
+        const glm::dvec3& v1 = verts[i1];
+        const glm::dvec3& v2 = verts[i2];
+
+        glm::dvec3 n = glm::cross(v1 - v0, v2 - v0);
+        const double len2 = glm::dot(n, n);
+        if (len2 > 1e-24) {
+            n *= (0.001 / std::sqrt(len2));
+        } else {
+            n = glm::dvec3(0.0, 0.0, 0.0);
+        }
+
+        outTriangles.append(MPoint(v0.x + n.x, v0.y + n.y, v0.z + n.z));
+        outTriangles.append(MPoint(v1.x + n.x, v1.y + n.y, v1.z + n.z));
+        outTriangles.append(MPoint(v2.x + n.x, v2.y + n.y, v2.z + n.z));
+    }
+}
+
+} // namespace
 
 IntersectionMarkerNode::IntersectionMarkerNode() {}
 IntersectionMarkerNode::~IntersectionMarkerNode() {}
@@ -76,39 +151,42 @@ void* IntersectionMarkerNode::creator()
     return new IntersectionMarkerNode();
 }
 
-void IntersectionMarkerNode::postConstructor() {
+void IntersectionMarkerNode::postConstructor()
+{
     setExistWithoutInConnections(false);
 }
-
 
 
 MStatus IntersectionMarkerNode::initialize()
 {
     MStatus status;
 
-    MFnTypedAttribute tOutputAttr;  // means writable output attribute
-    MFnTypedAttribute tInputAttr;  // meanst read-only input attribute
+    MFnTypedAttribute tInputAttr;
     MFnMatrixAttribute mAttr;
     MFnNumericAttribute nAttr;
     MFnEnumAttribute eAttr;
 
     // Initialize Mesh A
     meshA = tInputAttr.create(MESH_A, MESH_A, MFnData::kMesh, MObject::kNullObj, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
     status = addAttribute(meshA);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
     // Initialize Mesh B
     meshB = tInputAttr.create(MESH_B, MESH_B, MFnData::kMesh, MObject::kNullObj, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
     status = addAttribute(meshB);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
-    // Initialize Mesh A
+    // Initialize Smooth Mesh A
     smoothMeshA = tInputAttr.create("inSmoothMeshA", "inSmoothMeshA", MFnData::kMesh, MObject::kNullObj, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
     status = addAttribute(smoothMeshA);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
-    // Initialize Mesh B
+    // Initialize Smooth Mesh B
     smoothMeshB = tInputAttr.create("inSmoothMeshB", "inSmoothMeshB", MFnData::kMesh, MObject::kNullObj, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
     status = addAttribute(smoothMeshB);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
@@ -122,19 +200,19 @@ MStatus IntersectionMarkerNode::initialize()
 
     // Showing Result of Intersection
     showMeshA = nAttr.create(SHOW_MESH_A, SHOW_MESH_A, MFnNumericData::kBoolean, 1);
-    status = addAttribute(showMeshA);
     nAttr.setStorable(true);
     nAttr.setWritable(true);
     nAttr.setReadable(false);
     nAttr.setKeyable(true);
+    status = addAttribute(showMeshA);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
     showMeshB = nAttr.create(SHOW_MESH_B, SHOW_MESH_B, MFnNumericData::kBoolean, 1);
-    status = addAttribute(showMeshB);
     nAttr.setStorable(true);
     nAttr.setWritable(true);
     nAttr.setReadable(false);
     nAttr.setKeyable(true);
+    status = addAttribute(showMeshB);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
     // Initialize Rest Intersected
@@ -144,6 +222,7 @@ MStatus IntersectionMarkerNode::initialize()
     nAttr.setWritable(false);
     nAttr.setReadable(true);
     status = addAttribute(restIntersected);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
 
     // Initialize Vertex Checksum of Meshes
     vertexChecksumA = nAttr.create(VERTEX_CHECKSUM_A, VERTEX_CHECKSUM_A, MFnNumericData::kInt, -1);
@@ -289,388 +368,435 @@ MStatus IntersectionMarkerNode::preEvaluation(
 
 
 MStatus IntersectionMarkerNode::postEvaluation(
-    const  MDGContext& context,
+    const MDGContext& context,
     const MEvaluationNode& evaluationNode,
     PostEvaluationType evalType
 ) {
-    // TODO: Implement this function
-    MStatus status;
-
-    // MGlobal::displayInfo("node Post Evaluation");
-    if(!context.isNormal()) {
-        return MStatus::kFailure;
+    // Non-normal contexts (Cached Playback / getAttr -time) must succeed without mutating VP2 state.
+    if (!context.isNormal()) {
+        return MStatus::kSuccess;
     }
 
-    if(evalType == kLeaveDirty)
-    {
+    if (evalType != kLeaveDirty) {
+        MStatus status;
+        const bool dirty =
+            (evaluationNode.dirtyPlugExists(meshA, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(meshB, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(smoothMeshA, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(smoothMeshB, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(offsetMatrixA, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(offsetMatrixB, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(kernelType, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(collisionMode, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(showMeshA, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(showMeshB, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(smoothModeA, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(smoothModeB, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(smoothLevelA, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(smoothLevelB, &status) && status);
+
+        if (dirty) {
+            MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
+        }
     }
-    else if (
-        (evaluationNode.dirtyPlugExists(meshA, &status) && status ) || 
-        (evaluationNode.dirtyPlugExists(meshB, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(smoothMeshA, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(smoothMeshB, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(offsetMatrixA, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(offsetMatrixB, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(kernelType, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(collisionMode, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(showMeshA, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(showMeshB, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(smoothModeA, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(smoothModeB, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(smoothLevelA, &status) && status ) ||
-        (evaluationNode.dirtyPlugExists(smoothLevelB, &status) && status )
-    ) {
-        MDataBlock block = forceCache();
-        MDataHandle meshAHandle = block.inputValue(meshA, &status);
-        MDataHandle meshBHandle = block.inputValue(meshB, &status);
-        MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
-    }
-   return MStatus::kSuccess;
+    return MStatus::kSuccess;
 }
 
 
-// The compute function is called when the node is marked dirty in Maya, 
-// meaning it has been modified in some way. In this function, we need to
-// perform intersection tests and determine where to draw markers based on the results.
 MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock)
 {
+    if (plug != outputIntersected && plug != vertexChecksumA && plug != vertexChecksumB) {
+        return MS::kUnknownParameter;
+    }
+
     MStatus status;
-    // MGlobal::displayInfo(MString("Computing...: ") + plug.name());
+    const bool isNormalContext = dataBlock.context().isNormal();
 
-    // Check if the plug parameter corresponds to the attribute that this node
-    // is supposed to handle
-    if (plug != outputIntersected) {
-        // return MStatus::kUnknownParameter;
-    }
-
-    // Get necessary input data from the dataBlock. This is usually data from
-    // the input attributes of the node.
-    MDataHandle meshAHandle = dataBlock.inputValue(meshA, &status);
-    if(status != MStatus::kSuccess) {
-        MGlobal::displayError("Failed to get meshA data handle");
-        return status;
-    }
-    MDataHandle meshBHandle = dataBlock.inputValue(meshB, &status);
-    if(status != MStatus::kSuccess) {
-        MGlobal::displayError("Failed to get meshB data handle");
-        return status;
-    }
-    MDataHandle offsetAHandle = dataBlock.inputValue(offsetMatrixA, &status);
-    if(status != MStatus::kSuccess) {
-        MGlobal::displayError("Failed to get offset A data handle");
-        return status;
-    }
-
-    MDataHandle offsetBHandle = dataBlock.inputValue(offsetMatrixB, &status);
-    if(status != MStatus::kSuccess) {
-        MGlobal::displayError("Failed to get offset B data handle");
-        return status;
-    }
-
+    // Read lightweight control plugs first so smoothMeshA/B are only pulled when smoothMode != 0.
     MDataHandle smoothModeAHandle = dataBlock.inputValue(smoothModeA, &status);
-    if(status != MStatus::kSuccess) {
-        MGlobal::displayError("Failed to get smoothModeA data handle");
-        return status;
-    }
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    const int smoothModeAVal = smoothModeAHandle.asInt();
+    smoothModeAHandle.setClean();
 
     MDataHandle smoothModeBHandle = dataBlock.inputValue(smoothModeB, &status);
-    if(status != MStatus::kSuccess) {
-        MGlobal::displayError("Failed to get smoothModeB data handle");
-        return status;
-    }
-
-    MDataHandle smoothLevelAHandle = dataBlock.inputValue(smoothLevelA, &status);
-    if(status != MStatus::kSuccess) {
-        MGlobal::displayError("Failed to get smoothLevelA data handle");
-        return status;
-    }
-
-    MDataHandle smoothLevelBHandle = dataBlock.inputValue(smoothLevelB, &status);
-    if(status != MStatus::kSuccess) {
-        MGlobal::displayError("Failed to get smoothLevelB data handle");
-        return status;
-    }
-
-    MDataHandle smoothMeshAHandle = dataBlock.inputValue(smoothMeshA, &status);
-    if(status != MStatus::kSuccess) {
-        MGlobal::displayError("Failed to get smoothMeshA data handle");
-        return status;
-    }
-
-    MDataHandle smoothMeshBHandle = dataBlock.inputValue(smoothMeshB, &status);
-    if(status != MStatus::kSuccess) {
-        MGlobal::displayError("Failed to get smoothMeshB data handle");
-        return status;
-    }
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    const int smoothModeBVal = smoothModeBHandle.asInt();
+    smoothModeBHandle.setClean();
 
     MDataHandle kernelHandle = dataBlock.inputValue(kernelType, &status);
     CHECK_MSTATUS_AND_RETURN_IT(status);
-    short kernelVal = kernelHandle.asShort();
+    const short kernelVal = kernelHandle.asShort();
     kernelHandle.setClean();
 
     MDataHandle modeHandle = dataBlock.inputValue(collisionMode, &status);
     CHECK_MSTATUS_AND_RETURN_IT(status);
-    short mode = modeHandle.asShort();
+    const short modeVal = modeHandle.asShort();
     modeHandle.setClean();
 
-    int smoothModeAObject = smoothModeAHandle.asInt();
-    int smoothModeBObject = smoothModeBHandle.asInt();
+    MDataHandle offsetAHandle = dataBlock.inputValue(offsetMatrixA, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    const MMatrix offsetA = offsetAHandle.asMatrix();
+    offsetAHandle.setClean();
 
-    smoothModeAHandle.setClean();
-    smoothModeBHandle.setClean();
-    smoothLevelAHandle.setClean();
-    smoothLevelBHandle.setClean();
+    MDataHandle offsetBHandle = dataBlock.inputValue(offsetMatrixB, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    const MMatrix offsetB = offsetBHandle.asMatrix();
+    offsetBHandle.setClean();
 
-    // Get the MObject of the meshes
-    // MObject meshAObject = meshAHandle.asMesh();
-    // MObject meshBObject = meshBHandle.asMesh();
-    MObject meshAObject;
-    if( smoothModeAObject == 0 ) {
-        meshAObject = meshAHandle.asMesh();
-    } else {
-        meshAObject = smoothMeshAHandle.asMesh();
-    }
-
-    MObject meshBObject;
-    if( smoothModeBObject == 0 ) {
-        meshBObject = meshBHandle.asMesh();
-    } else {
-        meshBObject = smoothMeshBHandle.asMesh();
-    }
-
-    MMatrix offsetA = offsetAHandle.asMatrix();
-    MMatrix offsetB = offsetBHandle.asMatrix();
-
-    MDataHandle showMeshAHandle = dataBlock.inputValue(showMeshA);
-    MDataHandle showMeshBHandle = dataBlock.inputValue(showMeshB);
-    bool showA = showMeshAHandle.asBool();
-    bool showB = showMeshBHandle.asBool();
+    MDataHandle showMeshAHandle = dataBlock.inputValue(showMeshA, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    const bool showA = showMeshAHandle.asBool();
     showMeshAHandle.setClean();
+
+    MDataHandle showMeshBHandle = dataBlock.inputValue(showMeshB, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    const bool showB = showMeshBHandle.asBool();
     showMeshBHandle.setClean();
 
-    // -------------------------------------------------------------------------------------------
-    // update checksums
-    // MGlobal::displayInfo("update checksums...");
-    int meshCheckA = getVertexChecksum(meshAObject, offsetA) ^ smoothModeAObject;
-    int meshCheckB = getVertexChecksum(meshBObject, offsetB) ^ smoothModeBObject;
+    // Conditionally pull ONLY the active mesh plug for A and B (avoiding smoothMesh eval when smoothMode == 0).
+    MObject meshAObject = MObject::kNullObj;
+    if (smoothModeAVal == 0) {
+        MDataHandle meshAHandle = dataBlock.inputValue(meshA, &status);
+        if (status) {
+            meshAObject = meshAHandle.asMesh();
+            meshAHandle.setClean();
+        }
+    } else {
+        MDataHandle smoothLevelAHandle = dataBlock.inputValue(smoothLevelA, &status);
+        if (status) smoothLevelAHandle.setClean();
+        MDataHandle smoothMeshAHandle = dataBlock.inputValue(smoothMeshA, &status);
+        if (status) {
+            meshAObject = smoothMeshAHandle.asMesh();
+            smoothMeshAHandle.setClean();
+        }
+    }
 
-    MDataHandle vertexChecksumAHandle = dataBlock.outputValue(vertexChecksumA);
-    MDataHandle vertexChecksumBHandle = dataBlock.outputValue(vertexChecksumB);
+    MObject meshBObject = MObject::kNullObj;
+    if (smoothModeBVal == 0) {
+        MDataHandle meshBHandle = dataBlock.inputValue(meshB, &status);
+        if (status) {
+            meshBObject = meshBHandle.asMesh();
+            meshBHandle.setClean();
+        }
+    } else {
+        MDataHandle smoothLevelBHandle = dataBlock.inputValue(smoothLevelB, &status);
+        if (status) smoothLevelBHandle.setClean();
+        MDataHandle smoothMeshBHandle = dataBlock.inputValue(smoothMeshB, &status);
+        if (status) {
+            meshBObject = smoothMeshBHandle.asMesh();
+            smoothMeshBHandle.setClean();
+        }
+    }
 
-    int checkA = vertexChecksumAHandle.asInt();
-    int checkB = vertexChecksumBHandle.asInt();
-    int newCheckA = meshCheckA ^ int(showA) ^ (int(kernelVal) << 8) ^ (int(mode) << 12);
-    int newCheckB = meshCheckB ^ int(showB);
+    MStatus statusA, statusB;
+    MFnMesh meshAFn;
+    MFnMesh meshBFn;
+    const bool validA = !meshAObject.isNull() && (statusA = meshAFn.setObject(meshAObject)) &&
+                        meshAFn.numPolygons() > 0 && meshAFn.numVertices() > 0;
+    const bool validB = !meshBObject.isNull() && (statusB = meshBFn.setObject(meshBObject)) &&
+                        meshBFn.numPolygons() > 0 && meshBFn.numVertices() > 0;
 
-    // If the checksums and kernel/mode settings are unchanged, we don't need to recompute.
-    if (hasComputed_ &&
-        checkA == newCheckA &&
-        checkB == newCheckB &&
-        lastKernelType_ == kernelVal &&
-        lastCollisionMode_ == mode) {
-        vertexChecksumAHandle.setClean();
-        vertexChecksumBHandle.setClean();
+    auto writeOutputsAndClean = [&](int chkA, int chkB, bool intersected) {
+        MDataHandle vertexChecksumAHandle = dataBlock.outputValue(vertexChecksumA, &status);
+        if (status) {
+            vertexChecksumAHandle.set(chkA);
+            vertexChecksumAHandle.setClean();
+        }
+        MDataHandle vertexChecksumBHandle = dataBlock.outputValue(vertexChecksumB, &status);
+        if (status) {
+            vertexChecksumBHandle.set(chkB);
+            vertexChecksumBHandle.setClean();
+        }
         MDataHandle outputIntersectedHandle = dataBlock.outputValue(outputIntersected, &status);
-        outputIntersectedHandle.set((intersectedFaceIdsA.size() > 0) || (intersectedFaceIdsB.size() > 0));
-        outputIntersectedHandle.setClean();
+        if (status) {
+            outputIntersectedHandle.set(intersected);
+            outputIntersectedHandle.setClean();
+        }
         dataBlock.setClean(plug);
+    };
 
+    // Disconnected, null, or empty mesh: clear stale viewport results immediately.
+    if (!validA || !validB) {
+        if (isNormalContext) {
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                hitFacesA_.clear();
+                hitFacesB_.clear();
+                lastRenderCheckA_ = 0;
+                lastRenderCheckB_ = 0;
+                lastKernelType_ = kernelVal;
+                lastCollisionMode_ = modeVal;
+                hasComputed_ = false;
+            }
+            MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
+        }
+        writeOutputsAndClean(0, 0, false);
         return MS::kSuccess;
     }
 
-    // -------------------------------------------------------------------------------------------
-    // Calculate intersections
-    // -------------------------------------------------------------------------------------------
+    // Compute 64-bit geometry + transform checksums
+    const uint64_t stateHashA = hashCombine64(getVertexChecksum64(meshAFn, offsetA), static_cast<uint64_t>(smoothModeAVal));
+    const uint64_t stateHashB = hashCombine64(getVertexChecksum64(meshBFn, offsetB), static_cast<uint64_t>(smoothModeBVal));
 
-    // Check if the result is cached
-    CacheKeyType key{ meshCheckA, meshCheckB, kernelVal, mode };
-    CacheResultType res;
-    if (this->cache.tryGet(key, res)) {
+    // Helper for Octree / KDTree evaluation (pure local, no member mutation)
+    auto runNonEmbreeKernel = [&](std::vector<int>& outA, std::vector<int>& outB) -> MStatus {
+        outA.clear();
+        outB.clear();
 
-        this->intersectedFaceIdsA = res.first;
-        this->intersectedFaceIdsB = res.second;
+        std::shared_ptr<SpatialDivisionKernel> kernelA = createKernel(kernelVal);
+        if (!kernelA) {
+            MGlobal::displayError("Invalid kernel type");
+            return MStatus::kFailure;
+        }
+        MBoundingBox bboxA = meshAFn.boundingBox();
+        bboxA.transformUsing(offsetA);
+        MStatus st = kernelA->build(meshAObject, bboxA, offsetA);
+        CHECK_MSTATUS_AND_RETURN_IT(st);
 
-    } else {
+        if (modeVal == 0) {
+            return checkIntersections(meshBObject, kernelA, offsetB, outA, outB);
+        } else if (modeVal == 1) {
+            std::shared_ptr<SpatialDivisionKernel> kernelB = createKernel(kernelVal);
+            if (!kernelB) {
+                MGlobal::displayError("Invalid kernel type");
+                return MStatus::kFailure;
+            }
+            MBoundingBox bboxB = meshBFn.boundingBox();
+            bboxB.transformUsing(offsetB);
+            st = kernelB->build(meshBObject, bboxB, offsetB);
+            CHECK_MSTATUS_AND_RETURN_IT(st);
 
-        // The result is not in the cache
-        this->intersectedFaceIdsA.clear();
-        this->intersectedFaceIdsB.clear();
+            K2KIntersection pairs = kernelA->intersectKernelKernel(*kernelB);
+            std::unordered_set<int> setA;
+            std::unordered_set<int> setB;
+            setA.reserve(pairs.first.size());
+            setB.reserve(pairs.second.size());
+            for (const auto& tri : pairs.first) {
+                setA.insert(tri.faceIndex);
+            }
+            for (const auto& tri : pairs.second) {
+                setB.insert(tri.faceIndex);
+            }
+            outA.assign(setA.begin(), setA.end());
+            outB.assign(setB.begin(), setB.end());
+            return MStatus::kSuccess;
+        }
+
+        MGlobal::displayError("Invalid collision mode");
+        return MStatus::kFailure;
+    };
+
+    // Non-normal MDGContext (e.g. getAttr -time, background Cached Playback):
+    // evaluate completely locally without mutating viewport state or persistent Embree scenes.
+    if (!isNormalContext) {
+        std::vector<int> localFacesA;
+        std::vector<int> localFacesB;
+        uint64_t keyCheckA = stateHashA;
+        uint64_t keyCheckB = stateHashB;
 
         if (kernelVal == 0) {
-            // Persistent Embree dynamic BVH refit + rtcCollide fast path
+            EmbreeKernel localA;
+            EmbreeKernel localB;
+            status = localA.update(meshAFn, offsetA, stateHashA);
+            CHECK_MSTATUS_AND_RETURN_IT(status);
+            status = localB.update(meshBFn, offsetB, stateHashB);
+            CHECK_MSTATUS_AND_RETURN_IT(status);
+
+            keyCheckA = hashCombine64(stateHashA, localA.topologyHash());
+            keyCheckB = hashCombine64(stateHashB, localB.topologyHash());
+            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal };
+            CacheResultType res;
+            if (cache_.tryGet(key, res)) {
+                localFacesA = std::move(res.facesA);
+                localFacesB = std::move(res.facesB);
+            } else {
+                if (!localA.collide(localB, localFacesA, localFacesB)) {
+                    return MStatus::kFailure;
+                }
+                cache_.put(key, CacheResultType{ localFacesA, localFacesB });
+            }
+        } else {
+            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal };
+            CacheResultType res;
+            if (cache_.tryGet(key, res)) {
+                localFacesA = std::move(res.facesA);
+                localFacesB = std::move(res.facesB);
+            } else {
+                status = runNonEmbreeKernel(localFacesA, localFacesB);
+                CHECK_MSTATUS_AND_RETURN_IT(status);
+                cache_.put(key, CacheResultType{ localFacesA, localFacesB });
+            }
+        }
+
+        const bool intersected = !localFacesA.empty() || !localFacesB.empty();
+        writeOutputsAndClean(foldChecksum64(keyCheckA), foldChecksum64(keyCheckB), intersected);
+        return MS::kSuccess;
+    }
+
+    // Normal evaluation context: serialize access to persistent node state against VP2 DrawOverride.
+    bool intersected = false;
+    uint64_t renderCheckA = 0;
+    uint64_t renderCheckB = 0;
+    bool stateUpdated = false;
+
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+
+        uint64_t keyCheckA = stateHashA;
+        uint64_t keyCheckB = stateHashB;
+
+        if (kernelVal == 0) {
             if (!embreeA_) {
                 embreeA_ = std::make_unique<EmbreeKernel>();
             }
             if (!embreeB_) {
                 embreeB_ = std::make_unique<EmbreeKernel>();
             }
-
-            status = embreeA_->update(meshAObject, offsetA);
+            // Passing stateHash skips vertex transform & rtcCommit* on stationary meshes.
+            status = embreeA_->update(meshAFn, offsetA, stateHashA);
             CHECK_MSTATUS_AND_RETURN_IT(status);
-            status = embreeB_->update(meshBObject, offsetB);
-            CHECK_MSTATUS_AND_RETURN_IT(status);
-
-            embreeA_->collide(*embreeB_, this->intersectedFaceIdsA, this->intersectedFaceIdsB);
-        } else {
-            // Build kernel A (Octree / KDTree)
-            std::shared_ptr<SpatialDivisionKernel> kernelA = createKernel(kernelVal);
-            if (!kernelA) {
-                MGlobal::displayError("Invalid kernel type");
-                return MStatus::kFailure;
-            }
-            MBoundingBox bboxA = getBoundingBox(smoothModeAObject == 0 ? meshA : smoothMeshA);
-            bboxA.transformUsing(offsetA);
-            status = kernelA->build(meshAObject, bboxA, offsetA);
+            status = embreeB_->update(meshBFn, offsetB, stateHashB);
             CHECK_MSTATUS_AND_RETURN_IT(status);
 
-            if (mode == 0) {
-                // Kernel A vs Mesh B Triangles
-                status = checkIntersections(meshAObject, meshBObject, kernelA, offsetB);
-                if(status != MStatus::kSuccess) {
-                    MGlobal::displayError("Failed to check intersections");
-                    return status;
-                }
-
-            } else if (mode == 1) {
-                // Kernel A vs Kernel B
-                std::shared_ptr<SpatialDivisionKernel> kernelB = createKernel(kernelVal);
-                if (!kernelB) {
-                    MGlobal::displayError("Invalid kernel type");
-                    return MStatus::kFailure;
-                }
-                MBoundingBox bboxB = getBoundingBox(smoothModeBObject == 0 ? meshB : smoothMeshB);
-                bboxB.transformUsing(offsetB);
-                status = kernelB->build(meshBObject, bboxB, offsetB);
-                CHECK_MSTATUS_AND_RETURN_IT(status);
-
-                K2KIntersection pairs = kernelA->intersectKernelKernel(*kernelB);
-                for (const auto& pair : pairs.first) {
-                    this->intersectedFaceIdsA.insert(pair.faceIndex);
-                }
-                for (const auto& pair : pairs.second) {
-                    this->intersectedFaceIdsB.insert(pair.faceIndex);
-                }
-
-            } else {
-                MGlobal::displayError("Invalid collision mode");
-                return MStatus::kFailure;
-            }
+            keyCheckA = hashCombine64(stateHashA, embreeA_->topologyHash());
+            keyCheckB = hashCombine64(stateHashB, embreeB_->topologyHash());
         }
 
-        // -------------------------------------------------------------------------------------------
-        // Store the result in the cache
-        CacheResultType newRes{this->intersectedFaceIdsA, this->intersectedFaceIdsB};
-        this->cache.put(key, newRes);
+        const uint64_t displayFlagsA =
+            static_cast<uint64_t>(showA ? 1U : 0U) |
+            (static_cast<uint64_t>(static_cast<uint16_t>(kernelVal)) << 8) |
+            (static_cast<uint64_t>(static_cast<uint16_t>(modeVal)) << 24);
+        renderCheckA = hashCombine64(keyCheckA, displayFlagsA);
+        renderCheckB = hashCombine64(keyCheckB, static_cast<uint64_t>(showB ? 1U : 0U));
+
+        if (hasComputed_ &&
+            lastRenderCheckA_ == renderCheckA &&
+            lastRenderCheckB_ == renderCheckB &&
+            lastKernelType_ == kernelVal &&
+            lastCollisionMode_ == modeVal) {
+            intersected = !hitFacesA_.empty() || !hitFacesB_.empty();
+        } else {
+            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal };
+            CacheResultType res;
+            if (cache_.tryGet(key, res)) {
+                hitFacesA_ = std::move(res.facesA);
+                hitFacesB_ = std::move(res.facesB);
+            } else {
+                std::vector<int> newFacesA;
+                std::vector<int> newFacesB;
+                if (kernelVal == 0) {
+                    if (!embreeA_->collide(*embreeB_, newFacesA, newFacesB)) {
+                        return MStatus::kFailure;
+                    }
+                } else {
+                    status = runNonEmbreeKernel(newFacesA, newFacesB);
+                    CHECK_MSTATUS_AND_RETURN_IT(status);
+                }
+                cache_.put(key, CacheResultType{ newFacesA, newFacesB });
+                hitFacesA_ = std::move(newFacesA);
+                hitFacesB_ = std::move(newFacesB);
+            }
+
+            lastRenderCheckA_ = renderCheckA;
+            lastRenderCheckB_ = renderCheckB;
+            lastKernelType_ = kernelVal;
+            lastCollisionMode_ = modeVal;
+            hasComputed_ = true;
+            stateUpdated = true;
+            intersected = !hitFacesA_.empty() || !hitFacesB_.empty();
+        }
     }
 
-    // Commit checksums and cached state only after intersection computation succeeds
-    vertexChecksumAHandle.set(newCheckA);
-    vertexChecksumAHandle.setClean();
-    vertexChecksumBHandle.set(newCheckB);
-    vertexChecksumBHandle.setClean();
-    lastKernelType_ = kernelVal;
-    lastCollisionMode_ = mode;
-    hasComputed_ = true;
-
-    // Get output data handle
-    MDataHandle outputIntersectedHandle = dataBlock.outputValue(outputIntersected, &status);
-    outputIntersectedHandle.set((intersectedFaceIdsA.size() > 0) || (intersectedFaceIdsB.size() > 0));
-    outputIntersectedHandle.setClean();
-
-    // clean up
-    meshAHandle.setClean();
-    meshBHandle.setClean();
-    outputIntersectedHandle.setClean();
-    dataBlock.setClean(plug);
-
-    smoothMeshAHandle.setClean();
-    smoothMeshBHandle.setClean();
+    writeOutputsAndClean(foldChecksum64(renderCheckA), foldChecksum64(renderCheckB), intersected);
+    if (stateUpdated) {
+        MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
+    }
 
     return MStatus::kSuccess;
 }
 
 
 MStatus IntersectionMarkerNode::checkIntersections(
-    MObject &meshAObject,
-    MObject &meshBObject,
-    std::shared_ptr<SpatialDivisionKernel> kernel,
-    MMatrix offset
-){
+    const MObject &meshBObject,
+    const std::shared_ptr<SpatialDivisionKernel>& kernel,
+    const MMatrix& offset,
+    std::vector<int>& outFacesA,
+    std::vector<int>& outFacesB
+) const {
     MStatus status;
-    // MGlobal::displayInfo("checkIntersections...");
-    intersectedFaceIdsA.clear();
-    intersectedFaceIdsB.clear();
+    outFacesA.clear();
+    outFacesB.clear();
 
-    // Iterate through the polygons in meshB
-    MFnMesh meshBFn(meshBObject);
-    int numPolygons = meshBFn.numPolygons();
+    MFnMesh meshBFn(meshBObject, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
 
-    MIntArray triangleCounts;   // number of triangles in each face
-    MIntArray triangleVertices; // The triangle vertex Ids for each triangle
-    MIntArray triangleIndices;  // The index array for each triangle in face vertex space
-    MPointArray vertexPositions;
-
-    meshBFn.getTriangles(triangleCounts, triangleVertices);
-    meshBFn.getTriangleOffsets(triangleCounts, triangleIndices);
-    meshBFn.getPoints(vertexPositions, MSpace::kObject);
-
-    // Calculate the offset into the triangleVertices array for each polygon
-    // And similarly, calculate the offset into the triangleIndices array for each polygon
-    MIntArray polygonTriangleOffsets(numPolygons, 0);
-    // MIntArray polygonIndexOffsets(numPolygons, 0);
-
-    for (int polygonIndex = 1; polygonIndex < numPolygons; polygonIndex++) {
-        int previousTriangles = triangleCounts[polygonIndex - 1];
-        polygonTriangleOffsets[polygonIndex] = polygonTriangleOffsets[polygonIndex - 1] + previousTriangles * 3;
-        // polygonIndexOffsets[polygonIndex] = polygonIndexOffsets[polygonIndex - 1] + previousTriangles;
+    const int numPolygons = meshBFn.numPolygons(&status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    if (numPolygons <= 0) {
+        return MStatus::kSuccess;
     }
 
-    // #pragma omp parallel
-    {
-        std::unordered_set<int> intersectedFaceIdsLocalA;
-        std::unordered_set<int> intersectedFaceIdsLocalB;
+    MIntArray triangleCounts;
+    MIntArray triangleVertices;
+    MPointArray vertexPositions;
 
-        // #pragma omp for
-        for (int polygonIndex = 0; polygonIndex < numPolygons; polygonIndex++) {
+    status = meshBFn.getTriangles(triangleCounts, triangleVertices);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    status = meshBFn.getPoints(vertexPositions, MSpace::kObject);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
 
-            TriangleData triangle;
-            int numTrianglesInPolygon = triangleCounts[polygonIndex];
-            int triangleVerticesOffset = polygonTriangleOffsets[polygonIndex];
-            // int triangleIndicesOffset = polygonIndexOffsets[polygonIndex];
+    if (static_cast<int>(triangleCounts.length()) < numPolygons) {
+        return MStatus::kFailure;
+    }
 
-            for (int triangleIndex = 0; triangleIndex < numTrianglesInPolygon; triangleIndex++) {
-                // Get the vertex positions of each triangle
+    std::vector<int> polygonTriangleOffsets(static_cast<size_t>(numPolygons), 0);
+    for (int polygonIndex = 1; polygonIndex < numPolygons; ++polygonIndex) {
+        const int previousTriangles = triangleCounts[static_cast<unsigned int>(polygonIndex - 1)];
+        polygonTriangleOffsets[static_cast<size_t>(polygonIndex)] =
+            polygonTriangleOffsets[static_cast<size_t>(polygonIndex - 1)] + previousTriangles * 3;
+    }
 
-                int vertexId0 = triangleVertices[triangleVerticesOffset + triangleIndex * 3 + 0];
-                int vertexId1 = triangleVertices[triangleVerticesOffset + triangleIndex * 3 + 1];
-                int vertexId2 = triangleVertices[triangleVerticesOffset + triangleIndex * 3 + 2];
-                MPoint p0 = vertexPositions[vertexId0] * offset;
-                MPoint p1 = vertexPositions[vertexId1] * offset;
-                MPoint p2 = vertexPositions[vertexId2] * offset;
-                TriangleData triangle(polygonIndex, triangleIndex, p0, p1, p2);
+    const unsigned int numVerts = vertexPositions.length();
+    const unsigned int numTriVerts = triangleVertices.length();
+    std::unordered_set<int> setA;
+    std::unordered_set<int> setB;
 
-                // Check intersection between triangle and the octree (kernel)
-                std::vector<TriangleData> intersectedTriangles = kernel->intersectKernelTriangle(triangle);
+    for (int polygonIndex = 0; polygonIndex < numPolygons; ++polygonIndex) {
+        const int numTrianglesInPolygon = triangleCounts[static_cast<unsigned int>(polygonIndex)];
+        const int triangleVerticesOffset = polygonTriangleOffsets[static_cast<size_t>(polygonIndex)];
 
-                // If there is any intersection, store the intersection data into intersectedVertexIdsLocal
-                if (!intersectedTriangles.empty()) {
-                    for(int k = 0; k < intersectedTriangles.size(); ++k) {
-                        int a = intersectedTriangles[k].faceIndex;
-                        int b = polygonIndex;
-                        intersectedFaceIdsLocalA.insert(a);
-                        intersectedFaceIdsLocalB.insert(b);
-                    }
+        for (int triangleIndex = 0; triangleIndex < numTrianglesInPolygon; ++triangleIndex) {
+            const unsigned int idxBase = static_cast<unsigned int>(triangleVerticesOffset + triangleIndex * 3);
+            if (idxBase + 2 >= numTriVerts) {
+                continue;
+            }
+            const int vertexId0 = triangleVertices[idxBase + 0];
+            const int vertexId1 = triangleVertices[idxBase + 1];
+            const int vertexId2 = triangleVertices[idxBase + 2];
+            if (vertexId0 < 0 || vertexId1 < 0 || vertexId2 < 0 ||
+                static_cast<unsigned int>(vertexId0) >= numVerts ||
+                static_cast<unsigned int>(vertexId1) >= numVerts ||
+                static_cast<unsigned int>(vertexId2) >= numVerts) {
+                continue;
+            }
+
+            const MPoint p0 = vertexPositions[static_cast<unsigned int>(vertexId0)] * offset;
+            const MPoint p1 = vertexPositions[static_cast<unsigned int>(vertexId1)] * offset;
+            const MPoint p2 = vertexPositions[static_cast<unsigned int>(vertexId2)] * offset;
+            TriangleData triangle(polygonIndex, triangleIndex, p0, p1, p2);
+
+            std::vector<TriangleData> intersectedTriangles = kernel->intersectKernelTriangle(triangle);
+            if (!intersectedTriangles.empty()) {
+                setB.insert(polygonIndex);
+                for (const TriangleData& hit : intersectedTriangles) {
+                    setA.insert(hit.faceIndex);
                 }
             }
         }
-
-        // #pragma omp critical
-        {
-            intersectedFaceIdsA.insert(intersectedFaceIdsLocalA.begin(), intersectedFaceIdsLocalA.end());
-            intersectedFaceIdsB.insert(intersectedFaceIdsLocalB.begin(), intersectedFaceIdsLocalB.end());
-        }
     }
 
+    outFacesA.assign(setA.begin(), setA.end());
+    outFacesB.assign(setB.begin(), setB.end());
     return MStatus::kSuccess;
 }
 
@@ -691,74 +817,113 @@ std::shared_ptr<SpatialDivisionKernel> IntersectionMarkerNode::createKernel(shor
 
 std::shared_ptr<SpatialDivisionKernel> IntersectionMarkerNode::getActiveKernel() const
 {
-    // Get the value of the 'kernel' attribute
     MPlug kernelPlug(thisMObject(), kernelType);
-    short kernelValue;
+    short kernelValue = 0;
     kernelPlug.getValue(kernelValue);
-
     return createKernel(kernelValue);
 }
 
 
 MStatus IntersectionMarkerNode::getInputDagMesh(const MObject inputAttr, MFnMesh &outMesh) const
 {
+    MStatus status;
     MPlug inputMeshPlug(thisMObject(), inputAttr);
-    MObject value = inputMeshPlug.asMObject();
-    outMesh.setObject(value);
-    
-    return MStatus::kSuccess; 
+    MObject value = inputMeshPlug.asMObject(&status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    if (value.isNull()) {
+        return MStatus::kFailure;
+    }
+    status = outMesh.setObject(value);
+    return status;
 }
 
 
-MStatus IntersectionMarkerNode::getSmoothMode( const MObject inputAttr, int &outSmoothMode ) const
+MStatus IntersectionMarkerNode::getSmoothMode(const MObject inputAttr, int &outSmoothMode) const
 {
+    MStatus status;
     MPlug inputMeshPlug(thisMObject(), inputAttr);
-
-    outSmoothMode = inputMeshPlug.asInt();
-    return MStatus::kSuccess;
-
+    outSmoothMode = inputMeshPlug.asInt(&status);
+    return status;
 }
 
 
 MStatus IntersectionMarkerNode::getOffsetMatrix(const MObject inputAttr, MMatrix &outMatrix) const
 {
+    MStatus status;
     MPlug inputMeshPlug(thisMObject(), inputAttr);
-
-    MObject value = inputMeshPlug.asMObject();
-    MFnMatrixData data(value);
+    MObject value = inputMeshPlug.asMObject(&status);
+    if (!status || value.isNull()) {
+        outMatrix = MMatrix::identity;
+        return status;
+    }
+    MFnMatrixData data(value, &status);
+    if (!status) {
+        outMatrix = MMatrix::identity;
+        return status;
+    }
     outMatrix = data.matrix();
-    
-    return MStatus::kSuccess; 
-}
-
-
-// Returns the bounding box of the mesh,
-// due to the fact that the MObject have no DAG information,
-// no dag path can returns no bounding box.
-// we need to get the DAG path of the mesh node first by traversing the input plug.
-MBoundingBox IntersectionMarkerNode::getBoundingBox(const MObject &meshObject) const
-{
-    MFnMesh fnMesh;
-
-    // TODO: check the MSatus
-    getInputDagMesh(meshObject, fnMesh);
-    MBoundingBox bbox = fnMesh.boundingBox();
-
-    return bbox;
+    return MStatus::kSuccess;
 }
 
 
 MStatus IntersectionMarkerNode::getChecksumA(int &outChecksum) const
 {
+    MStatus status;
     MPlug checksumPlug(thisMObject(), vertexChecksumA);
-    outChecksum = checksumPlug.asInt();
-    return MStatus::kSuccess;
+    outChecksum = checksumPlug.asInt(&status);
+    return status;
 }
 
 
 MStatus IntersectionMarkerNode::getChecksumB(int &outChecksum) const
 {
+    MStatus status;
     MPlug checksumPlug(thisMObject(), vertexChecksumB);
-    outChecksum = checksumPlug.asInt();
-    return MStatus::kSuccess;
+    outChecksum = checksumPlug.asInt(&status);
+    return status;
+}
+
+
+void IntersectionMarkerNode::getRenderChecksums(uint64_t& outCheckA, uint64_t& outCheckB) const
+{
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    outCheckA = lastRenderCheckA_;
+    outCheckB = lastRenderCheckB_;
+}
+
+
+bool IntersectionMarkerNode::hasIntersectedFaces(bool showA, bool showB) const
+{
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return (showA && !hitFacesA_.empty()) || (showB && !hitFacesB_.empty());
+}
+
+
+bool IntersectionMarkerNode::buildDrawTrianglesFromEmbreeCache(
+    bool showA,
+    bool showB,
+    MPointArray& outTriangles
+) const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (lastKernelType_ != 0 || !embreeA_ || !embreeB_) {
+        return false;
+    }
+
+    if (showA && !hitFacesA_.empty()) {
+        appendEmbreeCachedTriangles(*embreeA_, hitFacesA_, outTriangles);
+    }
+    if (showB && !hitFacesB_.empty()) {
+        appendEmbreeCachedTriangles(*embreeB_, hitFacesB_, outTriangles);
+    }
+    return true;
+}
+
+
+void IntersectionMarkerNode::copyIntersectedFaceIds(
+    std::vector<int>& outFacesA,
+    std::vector<int>& outFacesB
+) const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    outFacesA = hitFacesA_;
+    outFacesB = hitFacesB_;
 }

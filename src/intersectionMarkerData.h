@@ -4,27 +4,20 @@
 */
 #pragma once
 
-#include <vector>
 #include <maya/MUserData.h>
 #include <maya/MPointArray.h>
-#include <maya/MVectorArray.h>
 
 class IntersectionMarkerData : public MUserData
 {
 public:
-
 #if MAYA_API_VERSION < 20220000
-     IntersectionMarkerData() : MUserData(/* deleteAfterUse */ false) {}
+    IntersectionMarkerData() : MUserData(/* deleteAfterUse */ false) {}
 #else
-     IntersectionMarkerData() : MUserData() {}
+    IntersectionMarkerData() : MUserData() {}
 #endif
-    ~IntersectionMarkerData() {}
+    ~IntersectionMarkerData() override = default;
 
-    struct FaceData {
-        MPointArray vertices;
-        MPointArray edges;
-        MVectorArray normals;
-    };
-
-    std::vector<FaceData> faces;
+    // Flat batched draw arrays (1 drawManager.mesh call per primitive type)
+    MPointArray triangles;
+    MPointArray lines;
 };

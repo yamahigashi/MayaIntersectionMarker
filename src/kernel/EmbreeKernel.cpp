@@ -283,28 +283,33 @@ MStatus EmbreeKernel::update(const MFnMesh& meshFn, const MMatrix& offsetMatrix,
         return MStatus::kSuccess;
     }
 
-    MIntArray triangleCounts;
-    MIntArray triangleVertices;
-    status = meshFn.getTriangles(triangleCounts, triangleVertices);
+    // Read raw polygon connectivity via getVertices() (does NOT trigger Maya triangulation)
+    MIntArray polyCounts;
+    MIntArray polyConnects;
+    status = meshFn.getVertices(polyCounts, polyConnects);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
     const uint64_t curTopologyHash = computeTopologyHash(
-        curNumVerts, curNumPolys, curNumFaceVerts, triangleCounts, triangleVertices);
-    const size_t totalTris = static_cast<size_t>(triangleVertices.length()) / 3;
+        curNumVerts, curNumPolys, curNumFaceVerts, polyCounts, polyConnects);
 
     const bool topologyChanged =
         (scene_ == nullptr) ||
         (curNumVerts != numVertices_) ||
         (curNumPolys != numPolygons_) ||
         (curNumFaceVerts != numFaceVertices_) ||
-        (curTopologyHash != topologyHash_) ||
-        (totalTris != triToFaceId_.size());
+        (curTopologyHash != topologyHash_);
 
     if (!topologyChanged && stateHash != 0 && stateHash == lastStateHash_) {
         return MStatus::kSuccess;
     }
 
     if (topologyChanged) {
+        MIntArray triangleCounts;
+        MIntArray triangleVertices;
+        status = meshFn.getTriangles(triangleCounts, triangleVertices);
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+        const size_t totalTris = static_cast<size_t>(triangleVertices.length()) / 3;
+
         releaseScene();
         triIndices_.clear();
         triToFaceId_.clear();
@@ -442,8 +447,8 @@ MStatus EmbreeKernel::build(const MObject& meshObject, const MBoundingBox& /*bbo
 
 bool EmbreeKernel::collide(
     const EmbreeKernel& other,
-    std::unordered_set<int>& outFacesA,
-    std::unordered_set<int>& outFacesB
+    std::vector<int>& outFacesA,
+    std::vector<int>& outFacesB
 ) const
 {
     outFacesA.clear();
@@ -482,14 +487,32 @@ bool EmbreeKernel::collide(
 
     for (int i = 0; i < numPolygons_; ++i) {
         if (hitA[static_cast<size_t>(i)].load(std::memory_order_relaxed)) {
-            outFacesA.insert(i);
+            outFacesA.push_back(i);
         }
     }
     for (int i = 0; i < other.numPolygons_; ++i) {
         if (hitB[static_cast<size_t>(i)].load(std::memory_order_relaxed)) {
-            outFacesB.insert(i);
+            outFacesB.push_back(i);
         }
     }
+    return true;
+}
+
+bool EmbreeKernel::collide(
+    const EmbreeKernel& other,
+    std::unordered_set<int>& outFacesA,
+    std::unordered_set<int>& outFacesB
+) const
+{
+    outFacesA.clear();
+    outFacesB.clear();
+    std::vector<int> vecA;
+    std::vector<int> vecB;
+    if (!collide(other, vecA, vecB)) {
+        return false;
+    }
+    outFacesA.insert(vecA.begin(), vecA.end());
+    outFacesB.insert(vecB.begin(), vecB.end());
     return true;
 }
 

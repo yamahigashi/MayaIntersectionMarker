@@ -7,14 +7,16 @@
 #include "SpatialDivisionKernel.h"
 #include "intersectionMarkerData.h"
 
-#include <string>
-#include <vector>
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <mutex>
-#include <utility> // for std::pair
-#include <unordered_set>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include <maya/MDagPath.h>
 #include <maya/MDataHandle.h>
@@ -23,6 +25,7 @@
 #include <maya/MPxLocatorNode.h>
 #include <maya/MObject.h>
 #include <maya/MPlug.h>
+#include <maya/MPointArray.h>
 #include <maya/MString.h>
 #include <maya/MTypeId.h>
 
@@ -40,7 +43,7 @@
 #define COLLISION_MODE     "collisionMode"
 #define OUTPUT_INTERSECTED "outputIntersected"
 #define OUT_MESH           "outMesh"
-#define CACHE_SIZE         10000
+#define CACHE_SIZE         1024
 
 
 struct pair_hash {
@@ -54,8 +57,8 @@ struct pair_hash {
 };
 
 struct CacheKeyType {
-    int checkA;
-    int checkB;
+    uint64_t checkA;
+    uint64_t checkB;
     short kernelType;
     short collisionMode;
 
@@ -69,25 +72,23 @@ struct CacheKeyType {
 
 struct CacheKeyHash {
     std::size_t operator()(const CacheKeyType& k) const {
-        std::size_t seed = std::hash<int>{}(k.checkA);
-        auto combine = [&seed](std::size_t h) {
-            seed ^= h + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
-        };
-        combine(std::hash<int>{}(k.checkB));
-        combine(std::hash<short>{}(k.kernelType));
-        combine(std::hash<short>{}(k.collisionMode));
-        return seed;
+        uint64_t h = 0x243f6a8885a308d3ULL;
+        h = hashCombine64(h, k.checkA);
+        h = hashCombine64(h, k.checkB);
+        const uint64_t packed =
+            (static_cast<uint64_t>(static_cast<uint16_t>(k.kernelType)) << 16) |
+            static_cast<uint64_t>(static_cast<uint16_t>(k.collisionMode));
+        h = hashCombine64(h, packed);
+        return static_cast<std::size_t>(splitmix64(h));
     }
 };
 
 
-
-// The type for the value of the cache
+// Compact cache payload using contiguous vectors instead of unordered_sets
 struct CacheResultType {
-    std::unordered_set<int> first;
-    std::unordered_set<int> second;
+    std::vector<int> facesA;
+    std::vector<int> facesB;
 };
-
 
 
 template <typename KeyType, typename ValueType, typename HashFunc>
@@ -99,7 +100,7 @@ private:
     std::unordered_map<KeyType, typename std::list<std::pair<KeyType, ValueType>>::iterator, HashFunc> map_;
 
 public:
-    LRUCache(size_t max_size) : max_size_(max_size) {}
+    explicit LRUCache(size_t max_size) : max_size_(max_size) {}
 
     void put(const KeyType& key, const ValueType& value)
     {
@@ -107,17 +108,14 @@ public:
         auto iter = map_.find(key);
         if (iter != map_.end())
         {
-            // Update the existing value and move it to the front of the list
             iter->second->second = value;
             list_.splice(list_.begin(), list_, iter->second);
         }
         else
         {
-            // Add a new value to the cache
             list_.emplace_front(key, value);
             map_[key] = list_.begin();
 
-            // If the cache is too large, remove the least recently used item
             if (list_.size() > max_size_) {
                 map_.erase(list_.back().first);
                 list_.pop_back();
@@ -146,6 +144,13 @@ public:
         }
         throw std::out_of_range("Key not found in cache");
     }
+
+    void clear()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        list_.clear();
+        map_.clear();
+    }
 };
 
 using CacheType = LRUCache<CacheKeyType, CacheResultType, CacheKeyHash>;
@@ -162,26 +167,29 @@ public:
     static     void*    creator();
     static  MStatus     initialize();
                void     postConstructor() override;
-            MStatus     postEvaluation(const  MDGContext& context, const MEvaluationNode& evaluationNode, PostEvaluationType evalType) override;
-            MStatus     compute(const MPlug &plug, MDataBlock &dataBlock);
+            MStatus     postEvaluation(const MDGContext& context, const MEvaluationNode& evaluationNode, PostEvaluationType evalType) override;
+            MStatus     compute(const MPlug &plug, MDataBlock &dataBlock) override;
 
-    // static MStatus      onInitializePlugin();
-    // static MStatus      onUninitializePlugin();
-
-    static MStatus      getCacheKey(MObject &node, std::string &key);
-    static MStatus      getCacheKeyFromMesh(MObject &meshObjA, MObject &meshObjB, std::string &key);
-
-std::shared_ptr<SpatialDivisionKernel> getActiveKernel() const;
-std::shared_ptr<SpatialDivisionKernel> createKernel(short kernelValue) const;
-            MStatus     checkIntersections(MObject &meshAObject, MObject &meshBObject, std::shared_ptr<SpatialDivisionKernel> kernel, MMatrix offset);
+    std::shared_ptr<SpatialDivisionKernel> getActiveKernel() const;
+    std::shared_ptr<SpatialDivisionKernel> createKernel(short kernelValue) const;
+            MStatus     checkIntersections(
+                            const MObject &meshBObject,
+                            const std::shared_ptr<SpatialDivisionKernel>& kernel,
+                            const MMatrix& offset,
+                            std::vector<int>& outFacesA,
+                            std::vector<int>& outFacesB) const;
             MStatus     preEvaluation(const MDGContext& context, const MEvaluationNode& evaluationNode) override;
             MStatus     getInputDagMesh(const MObject inputAttr, MFnMesh &outMesh) const;
             MStatus     getOffsetMatrix(const MObject inputAttr, MMatrix &outMatrix) const;
             MStatus     getChecksumA(int &outChecksum) const;
             MStatus     getChecksumB(int &outChecksum) const;
-      MBoundingBox      getBoundingBox(const MObject &meshObject) const;
-           MStatus      createMeshFromTriangles(const MObject& meshAObject, const MIntArray& intersectedTriangleIDs, MFnMesh& outputMeshFn);
-            MStatus     getSmoothMode( const MObject inputAttr, int &outSmoothMode ) const;
+            MStatus     getSmoothMode(const MObject inputAttr, int &outSmoothMode) const;
+
+    // Thread-safe render state accessors for IntersectionMarkerDrawOverride
+               void     getRenderChecksums(uint64_t& outCheckA, uint64_t& outCheckB) const;
+               bool     hasIntersectedFaces(bool showA, bool showB) const;
+               bool     buildDrawTrianglesFromEmbreeCache(bool showA, bool showB, MPointArray& outTriangles) const;
+               void     copyIntersectedFaceIds(std::vector<int>& outFacesA, std::vector<int>& outFacesB) const;
 
              MPlug      meshAPlug() const { return MPlug(thisMObject(), meshA); }
              MPlug      meshBPlug() const { return MPlug(thisMObject(), meshB); }
@@ -208,20 +216,25 @@ public:
     static MObject      smoothLevelB;
 
     static MObject      outputIntersected;
-    
+
     static MString      NODE_NAME;
     static MTypeId      NODE_ID;
 
     static MString      drawDbClassification;
     static MString      drawRegistrantId;
 
-  static CacheType      cache;
-    std::unordered_set<int> intersectedFaceIdsA;
-    std::unordered_set<int> intersectedFaceIdsB;
-
 private:
+    // Per-node 64-bit LRU cache (eliminates cross-scene leaks and cross-node contention)
+    CacheType           cache_{CACHE_SIZE};
+
+    // Guarded by stateMutex_ for Parallel EM / Cached Playback + VP2 DrawOverride safety
+    mutable std::mutex  stateMutex_;
     std::unique_ptr<EmbreeKernel> embreeA_;
     std::unique_ptr<EmbreeKernel> embreeB_;
+    std::vector<int>    hitFacesA_;
+    std::vector<int>    hitFacesB_;
+    uint64_t            lastRenderCheckA_ = 0;
+    uint64_t            lastRenderCheckB_ = 0;
     short               lastKernelType_ = -1;
     short               lastCollisionMode_ = -1;
     bool                hasComputed_ = false;
