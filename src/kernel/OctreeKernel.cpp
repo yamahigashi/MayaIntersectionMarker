@@ -12,11 +12,24 @@
 #include <maya/MStatus.h>
 
 #include <queue>
+#include <type_traits>
+
+namespace {
+template <typename Fn>
+inline bool callMayaOk(Fn&& fn)
+{
+    if constexpr (std::is_same_v<std::invoke_result_t<Fn>, MStatus>) {
+        return fn() == MStatus::kSuccess;
+    } else {
+        fn();
+        return true;
+    }
+}
+} // namespace
 
 
 MStatus OctreeKernel::build(const MObject& meshObject, const MBoundingBox& bbox, const MMatrix& offsetMatrix)
 {
-    MStatus status;
     // Clear previous data if exists
     if (root != nullptr) {
         clear(root);
@@ -29,14 +42,19 @@ MStatus OctreeKernel::build(const MObject& meshObject, const MBoundingBox& bbox,
     MItMeshPolygon itPoly(meshObject);
     for (; !itPoly.isDone(); itPoly.next()) {
 
-        int numTriangles;
-        itPoly.numTriangles(numTriangles);
+        int numTriangles = 0;
+        if (!callMayaOk([&]() { return itPoly.numTriangles(numTriangles); }) || numTriangles <= 0) {
+            continue;
+        }
 
         for (int i = 0; i < numTriangles; ++i) {
 
             MPointArray points;
             MIntArray vertexList;
-            itPoly.getTriangle(i, points, vertexList, MSpace::kObject);
+            if (!callMayaOk([&]() { return itPoly.getTriangle(i, points, vertexList, MSpace::kObject); }) ||
+                points.length() < 3) {
+                continue;
+            }
 
             MPoint p0 = points[0] * offsetMatrix;
             MPoint p1 = points[1] * offsetMatrix;

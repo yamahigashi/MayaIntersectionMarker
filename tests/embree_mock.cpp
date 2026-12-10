@@ -6,10 +6,13 @@
 #include <vector>
 
 struct RTCDeviceTy {
-    int dummy = 1;
+    RTCError lastError = RTC_ERROR_NONE;
+    RTCErrorFunction errorFn = nullptr;
+    void* errorUserPtr = nullptr;
 };
 
 struct RTCGeometryTy {
+    RTCDeviceTy* device = nullptr;
     RTCGeometryType type = RTC_GEOMETRY_TYPE_USER;
     RTCBuildQuality quality = RTC_BUILD_QUALITY_LOW;
     unsigned int primCount = 0;
@@ -21,11 +24,20 @@ struct RTCGeometryTy {
 };
 
 struct RTCSceneTy {
+    RTCDeviceTy* device = nullptr;
     RTCSceneFlags flags = RTC_SCENE_FLAG_NONE;
     RTCBuildQuality quality = RTC_BUILD_QUALITY_LOW;
     std::vector<RTCGeometryTy*> geoms;
     int commitCount = 0;
 };
+
+static inline void reportMockError(RTCDeviceTy* device, RTCError code, const char* msg) {
+    if (!device) return;
+    device->lastError = code;
+    if (device->errorFn) {
+        device->errorFn(device->errorUserPtr, code, msg);
+    }
+}
 
 extern "C" {
 
@@ -37,10 +49,24 @@ void rtcReleaseDevice(RTCDevice device) {
     delete device;
 }
 
-void rtcSetDeviceErrorFunction(RTCDevice, RTCErrorFunction, void*) {}
+void rtcSetDeviceErrorFunction(RTCDevice device, RTCErrorFunction error, void* userPtr) {
+    if (!device) return;
+    device->errorFn = error;
+    device->errorUserPtr = userPtr;
+}
 
-RTCScene rtcNewScene(RTCDevice) {
-    return new RTCSceneTy();
+enum RTCError rtcGetDeviceError(RTCDevice device) {
+    if (!device) return RTC_ERROR_INVALID_ARGUMENT;
+    enum RTCError err = device->lastError;
+    device->lastError = RTC_ERROR_NONE;
+    return err;
+}
+
+RTCScene rtcNewScene(RTCDevice device) {
+    if (!device) return nullptr;
+    auto* s = new RTCSceneTy();
+    s->device = device;
+    return s;
 }
 
 void rtcReleaseScene(RTCScene scene) {
@@ -55,8 +81,10 @@ void rtcSetSceneBuildQuality(RTCScene scene, enum RTCBuildQuality quality) {
     if (scene) scene->quality = quality;
 }
 
-RTCGeometry rtcNewGeometry(RTCDevice, enum RTCGeometryType type) {
+RTCGeometry rtcNewGeometry(RTCDevice device, enum RTCGeometryType type) {
+    if (!device) return nullptr;
     auto* g = new RTCGeometryTy();
+    g->device = device;
     g->type = type;
     return g;
 }
@@ -86,6 +114,10 @@ void rtcSetGeometryBoundsFunction(RTCGeometry geometry, RTCBoundsFunction bounds
 
 unsigned int rtcAttachGeometry(RTCScene scene, RTCGeometry geometry) {
     if (!scene || !geometry) return RTC_INVALID_GEOMETRY_ID;
+    if (scene->device != geometry->device) {
+        reportMockError(scene->device, RTC_ERROR_INVALID_OPERATION, "rtcAttachGeometry: device mismatch");
+        return RTC_INVALID_GEOMETRY_ID;
+    }
     unsigned int id = static_cast<unsigned int>(scene->geoms.size());
     scene->geoms.push_back(geometry);
     return id;
@@ -120,6 +152,10 @@ static inline bool boundsOverlap(const RTCBounds& a, const RTCBounds& b) {
 
 void rtcCollide(RTCScene scene0, RTCScene scene1, RTCCollideFunc callback, void* userPtr) {
     if (!scene0 || !scene1 || !callback) return;
+    if (scene0->device != scene1->device) {
+        reportMockError(scene0->device, RTC_ERROR_INVALID_OPERATION, "rtcCollide: scenes belong to different RTCDevices");
+        return;
+    }
 
     std::vector<RTCCollision> batch;
     batch.reserve(64);

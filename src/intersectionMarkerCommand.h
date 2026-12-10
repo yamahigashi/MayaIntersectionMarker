@@ -4,7 +4,9 @@
 */
 #pragma once
 
+#include <maya/MDagModifier.h>
 #include <maya/MDagPath.h>
+#include <maya/MDGModifier.h>
 #include <maya/MPxCommand.h>
 #include <maya/MSyntax.h>
 #include <maya/MStatus.h>
@@ -19,11 +21,11 @@ public:
     static void*        creator();
     static MSyntax      getSyntax();
 
-    virtual MStatus     doIt(const MArgList& argList);
-    virtual MStatus     redoIt();
-    virtual MStatus     undoIt();
+    MStatus             doIt(const MArgList& argList) override;
+    MStatus             redoIt() override;
+    MStatus             undoIt() override;
 
-    virtual bool        isUndoable() const;
+    bool                isUndoable() const override;
     virtual bool        hasSyntax()  const { return true; }
     
 public:
@@ -34,4 +36,8 @@ private:
     MDagPath            meshB;
     MObject             markerNode;
     MObject             xformNode;
+    MDagModifier        dagMod_;
+    MDGModifier         dgMod_;
+    bool                modifiersReady_;
+    bool                undoable_;
 };

@@ -24,8 +24,12 @@
 #include <maya/MPlug.h>
 
 
-IntersectionMarkerCommand::IntersectionMarkerCommand()  {
-    markerNode = MObject::kNullObj;
+IntersectionMarkerCommand::IntersectionMarkerCommand()
+    : markerNode(MObject::kNullObj)
+    , xformNode(MObject::kNullObj)
+    , modifiersReady_(false)
+    , undoable_(false)
+{
 }
 
 IntersectionMarkerCommand::~IntersectionMarkerCommand() {}
@@ -92,12 +96,13 @@ bool resolveNonIntermediateMeshShape(MDagPath& path)
 
 MStatus IntersectionMarkerCommand::doIt(const MArgList& argList)
 {
-    // MGlobal::displayInfo("IntersectionMarkerCommand::doIt");
     MStatus status;
-    MArgDatabase argsData(syntax(), argList);
+    MArgDatabase argsData(syntax(), argList, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
 
     MSelectionList selection;
-    argsData.getObjects(selection);
+    status = argsData.getObjects(selection);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
 
     status = selection.getDagPath(0, this->meshA);
     CHECK_MSTATUS_AND_RETURN_IT(status);
@@ -111,101 +116,178 @@ MStatus IntersectionMarkerCommand::doIt(const MArgList& argList)
         return MStatus::kFailure;
     }
 
-    MDGModifier dgMod;
-    MDagModifier dagMod;
+    return redoIt();
+}
 
-    this->xformNode = dagMod.createNode(IntersectionMarkerNode::NODE_ID, MObject::kNullObj, &status);
+MStatus IntersectionMarkerCommand::redoIt()
+{
+    if (this->modifiersReady_)
+    {
+        MStatus status = this->dagMod_.doIt();
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+
+        status = this->dgMod_.doIt();
+        if (!status)
+        {
+            this->dagMod_.undoIt();
+            return status;
+        }
+
+        this->setResult(MFnDependencyNode(this->markerNode).name());
+        return MStatus::kSuccess;
+    }
+
+    MStatus status;
+    this->xformNode = this->dagMod_.createNode(IntersectionMarkerNode::NODE_ID, MObject::kNullObj, &status);
     if (!status)
     {
         MString errorMsg = status.errorString();
         MGlobal::displayError(errorMsg);
         return MStatus::kFailure;
     }
-    MFnDependencyNode(this->xformNode).setName("intersectionMarkerXform");
-    status = dagMod.doIt();
+
+    status = this->dagMod_.renameNode(this->xformNode, "intersectionMarkerXform");
+    if (!status)
+    {
+        this->xformNode = MObject::kNullObj;
+        return status;
+    }
+
+    status = this->dagMod_.doIt();
+    if (!status)
+    {
+        this->xformNode = MObject::kNullObj;
+        return status;
+    }
+
     this->markerNode = MFnDagNode(this->xformNode).child(0, &status);
-    CHECK_MSTATUS_AND_RETURN_IT(status);
+    if (!status || this->markerNode.isNull())
+    {
+        this->dagMod_.undoIt();
+        this->markerNode = MObject::kNullObj;
+        this->xformNode = MObject::kNullObj;
+        return status ? MStatus::kFailure : status;
+    }
+
+    auto rollbackOnFailure = [this](MStatus err) -> MStatus {
+        this->dagMod_.undoIt();
+        this->markerNode = MObject::kNullObj;
+        this->xformNode = MObject::kNullObj;
+        return err;
+    };
 
     // input meshes
-    MFnMesh meshFnA(meshA);
-    MFnMesh meshFnB(meshB);
-    MPlug meshAPlug = MFnDependencyNode(meshFnA.object()).findPlug("outMesh", false, &status);
-    MPlug meshBPlug = MFnDependencyNode(meshFnB.object()).findPlug("outMesh", false, &status);
+    MFnMesh meshFnA(this->meshA, &status);
+    if (!status) return rollbackOnFailure(status);
+    MFnMesh meshFnB(this->meshB, &status);
+    if (!status) return rollbackOnFailure(status);
 
-    MFnDependencyNode markerNodeFn(this->markerNode);
+    MFnDependencyNode meshDepA(meshFnA.object(), &status);
+    if (!status) return rollbackOnFailure(status);
+    MFnDependencyNode meshDepB(meshFnB.object(), &status);
+    if (!status) return rollbackOnFailure(status);
+
+    MFnDependencyNode markerNodeFn(this->markerNode, &status);
+    if (!status) return rollbackOnFailure(status);
+
+    MPlug meshAPlug = meshDepA.findPlug("outMesh", false, &status);
+    if (!status) return rollbackOnFailure(status);
+    MPlug meshBPlug = meshDepB.findPlug("outMesh", false, &status);
+    if (!status) return rollbackOnFailure(status);
+
     MPlug markerInMeshAPlug = markerNodeFn.findPlug("inMeshA", false, &status);
+    if (!status) return rollbackOnFailure(status);
     MPlug markerInMeshBPlug = markerNodeFn.findPlug("inMeshB", false, &status);
+    if (!status) return rollbackOnFailure(status);
 
-    dgMod.connect(meshAPlug, markerInMeshAPlug);
-    dgMod.connect(meshBPlug, markerInMeshBPlug);
+    status = this->dgMod_.connect(meshAPlug, markerInMeshAPlug);
+    if (!status) return rollbackOnFailure(status);
+    status = this->dgMod_.connect(meshBPlug, markerInMeshBPlug);
+    if (!status) return rollbackOnFailure(status);
 
     // smooth meshes Subdivision
-    MPlug smoothMeshAPlug = MFnDependencyNode(meshFnA.object()).findPlug("outSmoothMesh", false, &status);
-    MPlug smoothMeshBPlug = MFnDependencyNode(meshFnB.object()).findPlug("outSmoothMesh", false, &status);
-    MPlug smoothModeAPlug = MFnDependencyNode(meshFnA.object()).findPlug("displaySmoothMesh", false, &status);
-    MPlug smoothModeBPlug = MFnDependencyNode(meshFnB.object()).findPlug("displaySmoothMesh", false, &status);
-    MPlug smoothLevelAPlug = MFnDependencyNode(meshFnA.object()).findPlug("smoothLevel", false, &status);
-    MPlug smoothLevelBPlug = MFnDependencyNode(meshFnB.object()).findPlug("smoothLevel", false, &status);
+    MPlug smoothMeshAPlug = meshDepA.findPlug("outSmoothMesh", false, &status);
+    if (!status) return rollbackOnFailure(status);
+    MPlug smoothMeshBPlug = meshDepB.findPlug("outSmoothMesh", false, &status);
+    if (!status) return rollbackOnFailure(status);
+    MPlug smoothModeAPlug = meshDepA.findPlug("displaySmoothMesh", false, &status);
+    if (!status) return rollbackOnFailure(status);
+    MPlug smoothModeBPlug = meshDepB.findPlug("displaySmoothMesh", false, &status);
+    if (!status) return rollbackOnFailure(status);
+    MPlug smoothLevelAPlug = meshDepA.findPlug("smoothLevel", false, &status);
+    if (!status) return rollbackOnFailure(status);
+    MPlug smoothLevelBPlug = meshDepB.findPlug("smoothLevel", false, &status);
+    if (!status) return rollbackOnFailure(status);
 
     MPlug markerInSmoothMeshAPlug = markerNodeFn.findPlug("inSmoothMeshA", false, &status);
+    if (!status) return rollbackOnFailure(status);
     MPlug markerInSmoothMeshBPlug = markerNodeFn.findPlug("inSmoothMeshB", false, &status);
+    if (!status) return rollbackOnFailure(status);
     MPlug markerSmoothModeAPlug = markerNodeFn.findPlug("smoothModeA", false, &status);
+    if (!status) return rollbackOnFailure(status);
     MPlug markerSmoothModeBPlug = markerNodeFn.findPlug("smoothModeB", false, &status);
+    if (!status) return rollbackOnFailure(status);
     MPlug markerSmoothLevelAPlug = markerNodeFn.findPlug("smoothLevelA", false, &status);
+    if (!status) return rollbackOnFailure(status);
     MPlug markerSmoothLevelBPlug = markerNodeFn.findPlug("smoothLevelB", false, &status);
+    if (!status) return rollbackOnFailure(status);
 
-    dgMod.connect(smoothMeshAPlug, markerInSmoothMeshAPlug);
-    dgMod.connect(smoothMeshBPlug, markerInSmoothMeshBPlug);
-    dgMod.connect(smoothModeAPlug, markerSmoothModeAPlug);
-    dgMod.connect(smoothModeBPlug, markerSmoothModeBPlug);
-    dgMod.connect(smoothLevelAPlug, markerSmoothLevelAPlug);
-    dgMod.connect(smoothLevelBPlug, markerSmoothLevelBPlug);
-    status = dgMod.doIt();
-    CHECK_MSTATUS_AND_RETURN_IT(status);
+    status = this->dgMod_.connect(smoothMeshAPlug, markerInSmoothMeshAPlug);
+    if (!status) return rollbackOnFailure(status);
+    status = this->dgMod_.connect(smoothMeshBPlug, markerInSmoothMeshBPlug);
+    if (!status) return rollbackOnFailure(status);
+    status = this->dgMod_.connect(smoothModeAPlug, markerSmoothModeAPlug);
+    if (!status) return rollbackOnFailure(status);
+    status = this->dgMod_.connect(smoothModeBPlug, markerSmoothModeBPlug);
+    if (!status) return rollbackOnFailure(status);
+    status = this->dgMod_.connect(smoothLevelAPlug, markerSmoothLevelAPlug);
+    if (!status) return rollbackOnFailure(status);
+    status = this->dgMod_.connect(smoothLevelBPlug, markerSmoothLevelBPlug);
+    if (!status) return rollbackOnFailure(status);
 
     // offset matrix (worldMatrix handles nested hierarchies and instanced shapes)
-    MPlug worldMatrixArrayA = MFnDagNode(meshA).findPlug("worldMatrix", false, &status);
-    CHECK_MSTATUS_AND_RETURN_IT(status);
-    MPlug meshAMatrixPlug = worldMatrixArrayA.elementByLogicalIndex(meshA.instanceNumber(), &status);
-    CHECK_MSTATUS_AND_RETURN_IT(status);
+    MPlug worldMatrixArrayA = MFnDagNode(this->meshA).findPlug("worldMatrix", false, &status);
+    if (!status) return rollbackOnFailure(status);
+    MPlug meshAMatrixPlug = worldMatrixArrayA.elementByLogicalIndex(this->meshA.instanceNumber(), &status);
+    if (!status) return rollbackOnFailure(status);
 
-    MPlug worldMatrixArrayB = MFnDagNode(meshB).findPlug("worldMatrix", false, &status);
-    CHECK_MSTATUS_AND_RETURN_IT(status);
-    MPlug meshBMatrixPlug = worldMatrixArrayB.elementByLogicalIndex(meshB.instanceNumber(), &status);
-    CHECK_MSTATUS_AND_RETURN_IT(status);
+    MPlug worldMatrixArrayB = MFnDagNode(this->meshB).findPlug("worldMatrix", false, &status);
+    if (!status) return rollbackOnFailure(status);
+    MPlug meshBMatrixPlug = worldMatrixArrayB.elementByLogicalIndex(this->meshB.instanceNumber(), &status);
+    if (!status) return rollbackOnFailure(status);
 
     MPlug markerOffsetAPlug = markerNodeFn.findPlug("offsetMatrixA", false, &status);
+    if (!status) return rollbackOnFailure(status);
     MPlug markerOffsetBPlug = markerNodeFn.findPlug("offsetMatrixB", false, &status);
+    if (!status) return rollbackOnFailure(status);
 
-    dgMod.connect(meshAMatrixPlug, markerOffsetAPlug);
-    dgMod.connect(meshBMatrixPlug, markerOffsetBPlug);
-    status = dgMod.doIt();
+    status = this->dgMod_.connect(meshAMatrixPlug, markerOffsetAPlug);
+    if (!status) return rollbackOnFailure(status);
+    status = this->dgMod_.connect(meshBMatrixPlug, markerOffsetBPlug);
+    if (!status) return rollbackOnFailure(status);
 
-    CHECK_MSTATUS_AND_RETURN_IT(status);
+    status = this->dgMod_.doIt();
+    if (!status) return rollbackOnFailure(status);
 
-    return status;
-}
+    this->modifiersReady_ = true;
+    this->undoable_ = true;
 
-MStatus IntersectionMarkerCommand::redoIt()
-{
-    // TODO: Implement this function.
-    // unsigned long checksum = MeshData::getVertexChecksum(this->meshA);
-    // this->setResult((int) checksum);
-
+    this->setResult(markerNodeFn.name());
     return MStatus::kSuccess;
 }
 
 
 MStatus IntersectionMarkerCommand::undoIt()
 {
-    MStatus status;
+    if (!this->modifiersReady_)
+    {
+        return MStatus::kSuccess;
+    }
 
-    MDGModifier dgModifier;
+    MStatus status = this->dgMod_.undoIt();
+    CHECK_MSTATUS_AND_RETURN_IT(status);
 
-    dgModifier.deleteNode(this->markerNode);
-    dgModifier.deleteNode(this->xformNode);
-
-    status = dgModifier.doIt();
+    status = this->dagMod_.undoIt();
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
     return MStatus::kSuccess;
@@ -214,5 +296,5 @@ MStatus IntersectionMarkerCommand::undoIt()
 
 bool IntersectionMarkerCommand::isUndoable() const
 {
-    return !this->markerNode.isNull();
+    return this->undoable_;
 }

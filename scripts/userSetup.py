@@ -47,7 +47,7 @@ def register_menu():
         echoCommand=True,
         command=textwrap.dedent(
             """
-                cmds.loadPlugin("MayaIntersectionMarker.mll", quiet=True)
+                cmds.loadPlugin("MayaIntersectionMarker", quiet=True)
                 cmds.intersectionMarker()
             """)
     )

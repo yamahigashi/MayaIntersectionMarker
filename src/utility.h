@@ -137,14 +137,27 @@ public:
 };
 
 
-static inline int getVertexChecksum(MObject polyObject, MMatrix& offsetMatrix)
+static inline uint64_t splitmix64(uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static inline uint64_t hashCombine64(uint64_t h, uint64_t v)
+{
+    h ^= splitmix64(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static inline uint64_t getVertexChecksum64(
+    const MFnMesh& meshFn,
+    const MMatrix& offsetMatrix,
+    uint64_t topologyHash = 0
+)
 {
     MStatus status;
-    MFnMesh meshFn(polyObject, &status);
-    if (!status) {
-        return 0;
-    }
-
     const int numVerts = meshFn.numVertices(&status);
     if (!status) {
         return 0;
@@ -152,42 +165,50 @@ static inline int getVertexChecksum(MObject polyObject, MMatrix& offsetMatrix)
     const int numPolys = meshFn.numPolygons();
     const int numFaceVerts = meshFn.numFaceVertices();
 
-    // Fast 64-bit FNV-1a / Murmur-style mix over topology counts, contiguous vertex buffer, and matrix
-    uint64_t h = 14695981039346656037ULL;
-    auto mix64 = [&h](uint64_t v) {
-        h ^= v;
-        h *= 1099511628211ULL;
-    };
-
-    mix64(static_cast<uint64_t>(numVerts));
-    mix64(static_cast<uint64_t>(numPolys));
-    mix64(static_cast<uint64_t>(numFaceVerts));
+    uint64_t h = 0x243f6a8885a308d3ULL;
+    h = hashCombine64(h, static_cast<uint64_t>(numVerts));
+    h = hashCombine64(h, static_cast<uint64_t>(numPolys));
+    h = hashCombine64(h, static_cast<uint64_t>(numFaceVerts));
+    if (topologyHash != 0) {
+        h = hashCombine64(h, topologyHash);
+    }
 
     const float* rawPts = meshFn.getRawPoints(&status);
     if (status && rawPts && numVerts > 0) {
         const size_t numFloats = static_cast<size_t>(numVerts) * 3;
         size_t i = 0;
         for (; i + 1 < numFloats; i += 2) {
-            uint64_t bits = 0;
-            std::memcpy(&bits, rawPts + i, sizeof(uint64_t));
-            mix64(bits);
+            float f0 = rawPts[i];
+            float f1 = rawPts[i + 1];
+            if (f0 == 0.0f) f0 = 0.0f;
+            if (f1 == 0.0f) f1 = 0.0f;
+            uint32_t b0 = 0, b1 = 0;
+            std::memcpy(&b0, &f0, sizeof(uint32_t));
+            std::memcpy(&b1, &f1, sizeof(uint32_t));
+            const uint64_t word = static_cast<uint64_t>(b0) | (static_cast<uint64_t>(b1) << 32);
+            h = hashCombine64(h, word);
         }
         if (i < numFloats) {
-            uint32_t bits = 0;
-            std::memcpy(&bits, rawPts + i, sizeof(uint32_t));
-            mix64(static_cast<uint64_t>(bits));
+            float f0 = rawPts[i];
+            if (f0 == 0.0f) f0 = 0.0f;
+            uint32_t b0 = 0;
+            std::memcpy(&b0, &f0, sizeof(uint32_t));
+            h = hashCombine64(h, static_cast<uint64_t>(b0));
         }
     } else if (numVerts > 0) {
         MPointArray points;
         if (meshFn.getPoints(points, MSpace::kObject)) {
             for (unsigned int i = 0; i < points.length(); ++i) {
+                double px = points[i].x == 0.0 ? 0.0 : points[i].x;
+                double py = points[i].y == 0.0 ? 0.0 : points[i].y;
+                double pz = points[i].z == 0.0 ? 0.0 : points[i].z;
                 uint64_t bx = 0, by = 0, bz = 0;
-                std::memcpy(&bx, &points[i].x, sizeof(uint64_t));
-                std::memcpy(&by, &points[i].y, sizeof(uint64_t));
-                std::memcpy(&bz, &points[i].z, sizeof(uint64_t));
-                mix64(bx);
-                mix64(by);
-                mix64(bz);
+                std::memcpy(&bx, &px, sizeof(uint64_t));
+                std::memcpy(&by, &py, sizeof(uint64_t));
+                std::memcpy(&bz, &pz, sizeof(uint64_t));
+                h = hashCombine64(h, bx);
+                h = hashCombine64(h, by);
+                h = hashCombine64(h, bz);
             }
         }
     }
@@ -195,16 +216,33 @@ static inline int getVertexChecksum(MObject polyObject, MMatrix& offsetMatrix)
     for (int r = 0; r < 4; ++r) {
         for (int c = 0; c < 4; ++c) {
             double val = offsetMatrix[r][c];
+            if (val == 0.0) val = 0.0;
             uint64_t bits = 0;
             std::memcpy(&bits, &val, sizeof(uint64_t));
-            mix64(bits);
+            h = hashCombine64(h, bits);
         }
     }
 
-    // Final avalanche mix to 32-bit int
-    h ^= (h >> 33);
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= (h >> 33);
+    return splitmix64(h);
+}
+
+static inline uint64_t getVertexChecksum64(
+    const MObject& polyObject,
+    const MMatrix& offsetMatrix,
+    uint64_t topologyHash = 0
+)
+{
+    MStatus status;
+    MFnMesh meshFn(polyObject, &status);
+    if (!status) {
+        return 0;
+    }
+    return getVertexChecksum64(meshFn, offsetMatrix, topologyHash);
+}
+
+static inline int getVertexChecksum(MObject polyObject, MMatrix& offsetMatrix)
+{
+    const uint64_t h = getVertexChecksum64(polyObject, offsetMatrix);
     return static_cast<int>(h ^ (h >> 32));
 }
 
@@ -558,39 +596,47 @@ static inline bool intersectTriangleTriangle (
 
     const glm::dvec3 na = Na / std::sqrt(naLen2);
     const glm::dvec3 nb = Nb / std::sqrt(nbLen2);
-    const double scale = (std::max)(std::sqrt(scaleA2), std::sqrt(scaleB2));
-    const double eps = 1e-9 * scale;
+    const double scaleA = std::sqrt(scaleA2);
+    const double scaleB = std::sqrt(scaleB2);
+
+    // Per-plane distance tolerances scaled to each triangle's own local coordinates
+    // so a giant triangle never swallows or clamps a tiny piercing triangle.
+    const double coordScaleA = (std::max)({
+        scaleA,
+        glm::length(p0 - q0),
+        glm::length(p1 - q0),
+        glm::length(p2 - q0)
+    });
+    const double coordScaleB = (std::max)({
+        scaleB,
+        glm::length(q0),
+        glm::length(q1),
+        glm::length(q2)
+    });
+    const double epsA = 1e-12 * coordScaleA;
+    const double epsB = 1e-12 * coordScaleB;
 
     // Signed distances from triangle A vertices to plane B.
     double da0 = glm::dot(nb, p0 - q0);
     double da1 = glm::dot(nb, p1 - q0);
     double da2 = glm::dot(nb, p2 - q0);
-    if ((std::max)({ da0, da1, da2 }) < -eps) return false;
-    if ((std::min)({ da0, da1, da2 }) >  eps) return false;
+    if ((std::max)({ da0, da1, da2 }) < -epsA) return false;
+    if ((std::min)({ da0, da1, da2 }) >  epsA) return false;
 
     // Signed distances from triangle B vertices to plane A (p0 is at origin).
     double db0 = glm::dot(na, q0);
     double db1 = glm::dot(na, q1);
     double db2 = glm::dot(na, q2);
-    if ((std::max)({ db0, db1, db2 }) < -eps) return false;
-    if ((std::min)({ db0, db1, db2 }) >  eps) return false;
-
-    if (std::fabs(da0) <= eps) da0 = 0.0;
-    if (std::fabs(da1) <= eps) da1 = 0.0;
-    if (std::fabs(da2) <= eps) da2 = 0.0;
-    if (std::fabs(db0) <= eps) db0 = 0.0;
-    if (std::fabs(db1) <= eps) db1 = 0.0;
-    if (std::fabs(db2) <= eps) db2 = 0.0;
+    if ((std::max)({ db0, db1, db2 }) < -epsB) return false;
+    if ((std::min)({ db0, db1, db2 }) >  epsB) return false;
 
     const glm::dvec3 D = glm::cross(na, nb);
     const double dLen = glm::length(D);
 
-    const bool coplanarA = (da0 == 0.0 && da1 == 0.0 && da2 == 0.0);
-    const bool coplanarB = (db0 == 0.0 && db1 == 0.0 && db2 == 0.0);
-    if (unlikely(coplanarA || coplanarB || dLen <= 1e-9)) {
-        // If planes are nearly parallel but separated, they do not intersect.
-        if (!coplanarA && !coplanarB &&
-            (std::fabs(da0) > 2.0 * eps || std::fabs(da1) > 2.0 * eps || std::fabs(da2) > 2.0 * eps)) {
+    // Only enter the 2D coplanar branch when the two triangle planes are actually parallel.
+    if (unlikely(dLen <= 1e-9)) {
+        const double coplanarTolB = 2.0 * epsB;
+        if (std::fabs(db0) > coplanarTolB || std::fabs(db1) > coplanarTolB || std::fabs(db2) > coplanarTolB) {
             return false;
         }
         const unsigned int dz = static_cast<unsigned int>(maxDim(na));
@@ -604,6 +650,13 @@ static inline bool intersectTriangleTriangle (
         const glm::dvec2 B2(q2[dx], q2[dy]);
         return intersectTriangleTriangle(A0, A1, A2, B0, B1, B2);
     }
+
+    if (std::fabs(da0) <= epsA) da0 = 0.0;
+    if (std::fabs(da1) <= epsA) da1 = 0.0;
+    if (std::fabs(da2) <= epsA) da2 = 0.0;
+    if (std::fabs(db0) <= epsB) db0 = 0.0;
+    if (std::fabs(db1) <= epsB) db1 = 0.0;
+    if (std::fabs(db2) <= epsB) db2 = 0.0;
 
     const glm::dvec3 dir = D / dLen;
     const double pa[3] = { glm::dot(dir, p0), glm::dot(dir, p1), glm::dot(dir, p2) };
@@ -639,7 +692,10 @@ static inline bool intersectTriangleTriangle (
     if (!computeInterval(pa, da, baMin, baMax)) return false;
     if (!computeInterval(pb, db, bbMin, bbMax)) return false;
 
-    return (baMin <= bbMax + eps) && (baMax >= bbMin - eps);
+    const double intervalEps =
+        1e-12 * (std::min)(scaleA, scaleB) +
+        1e-13 * (std::max)({ std::fabs(baMin), std::fabs(baMax), std::fabs(bbMin), std::fabs(bbMax) });
+    return (baMin <= bbMax + intervalEps) && (baMax >= bbMin - intervalEps);
 }
 
 

@@ -8,57 +8,140 @@
 #include <maya/MPoint.h>
 #include <maya/MPointArray.h>
 #include <maya/MIntArray.h>
-#include <maya/MGlobal.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace {
 
-void errorHandler(void* /*userPtr*/, enum RTCError code, const char* str)
+struct SharedEmbreeDeviceState {
+    std::mutex mutex;
+    std::weak_ptr<void> weakDevice;
+    std::atomic<int> lastErrorCode{ static_cast<int>(RTC_ERROR_NONE) };
+};
+
+SharedEmbreeDeviceState& getSharedDeviceState()
 {
-    MGlobal::displayError("Embree Error: ");
+    static SharedEmbreeDeviceState state;
+    return state;
+}
+
+const char* embreeErrorName(enum RTCError code)
+{
     switch (code) {
-        case RTC_ERROR_NONE:
-            MGlobal::displayError("No error has been recorded.\n");
-            break;
-        case RTC_ERROR_UNKNOWN:
-            MGlobal::displayError("An unknown error has occurred.\n");
-            break;
-        case RTC_ERROR_INVALID_ARGUMENT:
-            MGlobal::displayError("An invalid argument was passed.\n");
-            break;
-        case RTC_ERROR_INVALID_OPERATION:
-            MGlobal::displayError("The operation is not allowed for the current state.\n");
-            break;
-        case RTC_ERROR_OUT_OF_MEMORY:
-            MGlobal::displayError("There is not enough memory left to complete the operation.\n");
-            break;
-        case RTC_ERROR_UNSUPPORTED_CPU:
-            MGlobal::displayError("The CPU must support at least SSE2.\n");
-            break;
-        case RTC_ERROR_CANCELLED:
-            MGlobal::displayError("The operation was cancelled by the user.\n");
-            break;
-        default:
-            MGlobal::displayError("Unhandled Embree error code.\n");
-            break;
+        case RTC_ERROR_NONE: return "RTC_ERROR_NONE";
+        case RTC_ERROR_UNKNOWN: return "RTC_ERROR_UNKNOWN";
+        case RTC_ERROR_INVALID_ARGUMENT: return "RTC_ERROR_INVALID_ARGUMENT";
+        case RTC_ERROR_INVALID_OPERATION: return "RTC_ERROR_INVALID_OPERATION";
+        case RTC_ERROR_OUT_OF_MEMORY: return "RTC_ERROR_OUT_OF_MEMORY";
+        case RTC_ERROR_UNSUPPORTED_CPU: return "RTC_ERROR_UNSUPPORTED_CPU";
+        case RTC_ERROR_CANCELLED: return "RTC_ERROR_CANCELLED";
+        default: return "RTC_ERROR_UNHANDLED";
     }
-    if (str) {
-        MGlobal::displayError(str);
+}
+
+void errorHandler(void* userPtr, enum RTCError code, const char* str)
+{
+    if (userPtr) {
+        auto* state = static_cast<SharedEmbreeDeviceState*>(userPtr);
+        state->lastErrorCode.store(static_cast<int>(code), std::memory_order_relaxed);
     }
+    std::fprintf(stderr, "Embree Error (%s): %s\n", embreeErrorName(code), str ? str : "");
+}
+
+std::shared_ptr<void> acquireSharedDevice()
+{
+    auto& state = getSharedDeviceState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (auto existing = state.weakDevice.lock()) {
+        return existing;
+    }
+
+    RTCDevice dev = rtcNewDevice(nullptr);
+    if (!dev) {
+        std::fprintf(stderr, "Embree Error: failed to create shared RTCDevice\n");
+        return nullptr;
+    }
+    rtcSetDeviceErrorFunction(dev, errorHandler, &state);
+
+    std::shared_ptr<void> owner(dev, [](void* ptr) {
+        if (ptr) {
+            rtcReleaseDevice(static_cast<RTCDevice>(ptr));
+        }
+    });
+    state.weakDevice = owner;
+    return owner;
+}
+
+inline uint64_t hashStep64(uint64_t h, uint64_t v)
+{
+    h ^= v + 0x9e3779b97f4a7c15ULL;
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    return h;
+}
+
+inline uint64_t hashFinalize64(uint64_t h)
+{
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+}
+
+inline uint64_t computeTopologyHash(
+    int numVerts,
+    int numPolys,
+    int numFaceVerts,
+    const MIntArray& triangleCounts,
+    const MIntArray& triangleVertices
+)
+{
+    uint64_t h = 0x243f6a8885a308d3ULL;
+    h = hashStep64(h, (static_cast<uint64_t>(static_cast<uint32_t>(numVerts)) << 32) |
+                       static_cast<uint64_t>(static_cast<uint32_t>(numPolys)));
+    h = hashStep64(h, (static_cast<uint64_t>(static_cast<uint32_t>(numFaceVerts)) << 32) |
+                       static_cast<uint64_t>(triangleCounts.length()));
+    h = hashStep64(h, static_cast<uint64_t>(triangleVertices.length()));
+
+    const unsigned int countLen = triangleCounts.length();
+    unsigned int i = 0;
+    for (; i + 1 < countLen; i += 2) {
+        const uint64_t packed =
+            (static_cast<uint64_t>(static_cast<uint32_t>(triangleCounts[i])) << 32) |
+             static_cast<uint64_t>(static_cast<uint32_t>(triangleCounts[i + 1]));
+        h = hashStep64(h, packed);
+    }
+    if (i < countLen) {
+        h = hashStep64(h, static_cast<uint64_t>(static_cast<uint32_t>(triangleCounts[i])));
+    }
+
+    const unsigned int vertLen = triangleVertices.length();
+    i = 0;
+    for (; i + 1 < vertLen; i += 2) {
+        const uint64_t packed =
+            (static_cast<uint64_t>(static_cast<uint32_t>(triangleVertices[i])) << 32) |
+             static_cast<uint64_t>(static_cast<uint32_t>(triangleVertices[i + 1]));
+        h = hashStep64(h, packed);
+    }
+    if (i < vertLen) {
+        h = hashStep64(h, static_cast<uint64_t>(static_cast<uint32_t>(triangleVertices[i])));
+    }
+
+    return hashFinalize64(h);
 }
 
 inline float roundDownToFloat(double v)
 {
     float f = static_cast<float>(v);
     if (static_cast<double>(f) > v) {
-        f = std::nextafter(f, -std::numeric_limits<float>::infinity());
+        f = std::nextafter(f, -(std::numeric_limits<float>::infinity)());
     }
     return f;
 }
@@ -67,7 +150,7 @@ inline float roundUpToFloat(double v)
 {
     float f = static_cast<float>(v);
     if (static_cast<double>(f) < v) {
-        f = std::nextafter(f, std::numeric_limits<float>::infinity());
+        f = std::nextafter(f, (std::numeric_limits<float>::infinity)());
     }
     return f;
 }
@@ -84,10 +167,7 @@ struct CollideContext {
 EmbreeKernel::~EmbreeKernel()
 {
     releaseScene();
-    if (device_) {
-        rtcReleaseDevice(device_);
-        device_ = nullptr;
-    }
+    deviceOwner_.reset();
 }
 
 void EmbreeKernel::releaseScene()
@@ -162,126 +242,196 @@ void EmbreeKernel::collideCallback(void* userPtr, struct RTCCollision* collision
     }
 }
 
-MStatus EmbreeKernel::update(const MObject& meshObject, const MMatrix& offsetMatrix)
+MStatus EmbreeKernel::update(const MObject& meshObject, const MMatrix& offsetMatrix, uint64_t stateHash)
 {
     MStatus status;
     MFnMesh meshFn(meshObject, &status);
     CHECK_MSTATUS_AND_RETURN_IT(status);
+    return update(meshFn, offsetMatrix, stateHash);
+}
+
+MStatus EmbreeKernel::update(const MFnMesh& meshFn, const MMatrix& offsetMatrix, uint64_t stateHash)
+{
+    MStatus status;
 
     const int curNumVerts = meshFn.numVertices(&status);
     CHECK_MSTATUS_AND_RETURN_IT(status);
     const int curNumPolys = meshFn.numPolygons();
     const int curNumFaceVerts = meshFn.numFaceVertices();
 
-    if (!device_) {
-        device_ = rtcNewDevice(nullptr);
-        if (!device_) {
-            MGlobal::displayError("Failed to create Embree device");
+    if (!deviceOwner_) {
+        deviceOwner_ = acquireSharedDevice();
+        if (!deviceOwner_) {
             return MStatus::kFailure;
         }
-        rtcSetDeviceErrorFunction(device_, errorHandler, nullptr);
     }
+    RTCDevice dev = device();
+
+    if (curNumPolys <= 0 || curNumVerts <= 0) {
+        MIntArray emptyCounts;
+        MIntArray emptyVerts;
+        releaseScene();
+        triIndices_.clear();
+        triToFaceId_.clear();
+        worldVertices_.clear();
+        worldBounds_ = MBoundingBox();
+        numVertices_ = curNumVerts;
+        numPolygons_ = curNumPolys;
+        numFaceVertices_ = curNumFaceVerts;
+        topologyHash_ = computeTopologyHash(curNumVerts, curNumPolys, curNumFaceVerts, emptyCounts, emptyVerts);
+        lastStateHash_ = stateHash;
+        return MStatus::kSuccess;
+    }
+
+    MIntArray triangleCounts;
+    MIntArray triangleVertices;
+    status = meshFn.getTriangles(triangleCounts, triangleVertices);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+
+    const uint64_t curTopologyHash = computeTopologyHash(
+        curNumVerts, curNumPolys, curNumFaceVerts, triangleCounts, triangleVertices);
+    const size_t totalTris = static_cast<size_t>(triangleVertices.length()) / 3;
 
     const bool topologyChanged =
         (scene_ == nullptr) ||
         (curNumVerts != numVertices_) ||
         (curNumPolys != numPolygons_) ||
-        (curNumFaceVerts != numFaceVertices_);
+        (curNumFaceVerts != numFaceVertices_) ||
+        (curTopologyHash != topologyHash_) ||
+        (totalTris != triToFaceId_.size());
+
+    if (!topologyChanged && stateHash != 0 && stateHash == lastStateHash_) {
+        return MStatus::kSuccess;
+    }
 
     if (topologyChanged) {
         releaseScene();
         triIndices_.clear();
         triToFaceId_.clear();
+        lastStateHash_ = 0;
 
         numVertices_ = curNumVerts;
         numPolygons_ = curNumPolys;
         numFaceVertices_ = curNumFaceVerts;
+        topologyHash_ = curTopologyHash;
 
-        if (curNumPolys > 0 && curNumVerts > 0) {
-            MIntArray triangleCounts;
-            MIntArray triangleVertices;
-            status = meshFn.getTriangles(triangleCounts, triangleVertices);
-            CHECK_MSTATUS_AND_RETURN_IT(status);
-
-            const size_t totalTris = static_cast<size_t>(triangleVertices.length()) / 3;
-            triIndices_.resize(totalTris * 3);
-            for (size_t i = 0; i < totalTris * 3; ++i) {
-                triIndices_[i] = triangleVertices[static_cast<unsigned int>(i)];
+        triToFaceId_.reserve(totalTris);
+        const unsigned int countLen = triangleCounts.length();
+        const int polyLimit = (std::min)(curNumPolys, static_cast<int>(countLen));
+        for (int polyIdx = 0; polyIdx < polyLimit; ++polyIdx) {
+            const int count = triangleCounts[static_cast<unsigned int>(polyIdx)];
+            for (int t = 0; t < count; ++t) {
+                triToFaceId_.push_back(polyIdx);
             }
+        }
 
-            triToFaceId_.reserve(totalTris);
-            for (int polyIdx = 0; polyIdx < curNumPolys; ++polyIdx) {
-                const int count = triangleCounts[static_cast<unsigned int>(polyIdx)];
-                for (int t = 0; t < count; ++t) {
-                    triToFaceId_.push_back(polyIdx);
-                }
-            }
-
-            scene_ = rtcNewScene(device_);
-            if (!scene_) {
-                MGlobal::displayError("Failed to create Embree scene");
+        const size_t safeTris = (std::min)(totalTris, triToFaceId_.size());
+        triToFaceId_.resize(safeTris);
+        triIndices_.resize(safeTris * 3);
+        for (size_t i = 0; i < safeTris * 3; ++i) {
+            const int vIdx = triangleVertices[static_cast<unsigned int>(i)];
+            if (vIdx < 0 || vIdx >= curNumVerts) {
+                triIndices_.clear();
+                triToFaceId_.clear();
+                worldBounds_ = MBoundingBox();
                 return MStatus::kFailure;
             }
-            rtcSetSceneFlags(scene_, RTC_SCENE_FLAG_DYNAMIC);
-            rtcSetSceneBuildQuality(scene_, RTC_BUILD_QUALITY_LOW);
+            triIndices_[i] = static_cast<uint32_t>(vIdx);
+        }
 
-            if (!triToFaceId_.empty()) {
-                geom_ = rtcNewGeometry(device_, RTC_GEOMETRY_TYPE_USER);
-                if (!geom_) {
-                    MGlobal::displayError("Failed to create Embree user geometry");
-                    releaseScene();
-                    return MStatus::kFailure;
-                }
-                rtcSetGeometryBuildQuality(geom_, RTC_BUILD_QUALITY_LOW);
-                rtcSetGeometryUserPrimitiveCount(geom_, static_cast<unsigned int>(triToFaceId_.size()));
-                rtcSetGeometryUserData(geom_, this);
-                rtcSetGeometryBoundsFunction(geom_, EmbreeKernel::boundsFunc, this);
-                geomID_ = rtcAttachGeometry(scene_, geom_);
+        scene_ = rtcNewScene(dev);
+        if (!scene_) {
+            std::fprintf(stderr, "Embree Error: failed to create RTCScene\n");
+            return MStatus::kFailure;
+        }
+        rtcSetSceneFlags(scene_, RTC_SCENE_FLAG_DYNAMIC);
+        rtcSetSceneBuildQuality(scene_, RTC_BUILD_QUALITY_LOW);
+
+        if (!triToFaceId_.empty()) {
+            geom_ = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_USER);
+            if (!geom_) {
+                std::fprintf(stderr, "Embree Error: failed to create RTCGeometry\n");
+                releaseScene();
+                return MStatus::kFailure;
+            }
+            rtcSetGeometryBuildQuality(geom_, RTC_BUILD_QUALITY_REFIT);
+            rtcSetGeometryUserPrimitiveCount(geom_, static_cast<unsigned int>(triToFaceId_.size()));
+            rtcSetGeometryUserData(geom_, this);
+            rtcSetGeometryBoundsFunction(geom_, EmbreeKernel::boundsFunc, this);
+            geomID_ = rtcAttachGeometry(scene_, geom_);
+            if (geomID_ == RTC_INVALID_GEOMETRY_ID || rtcGetDeviceError(dev) != RTC_ERROR_NONE) {
+                releaseScene();
+                return MStatus::kFailure;
             }
         }
     }
 
-    // Update contiguous world-space vertex positions (both rebuild and refit frames)
+    // Update contiguous world-space vertex positions and world AABB in a single pass
     worldVertices_.resize(static_cast<size_t>(curNumVerts));
-    if (curNumVerts > 0) {
-        const double m00 = offsetMatrix[0][0], m01 = offsetMatrix[0][1], m02 = offsetMatrix[0][2];
-        const double m10 = offsetMatrix[1][0], m11 = offsetMatrix[1][1], m12 = offsetMatrix[1][2];
-        const double m20 = offsetMatrix[2][0], m21 = offsetMatrix[2][1], m22 = offsetMatrix[2][2];
-        const double m30 = offsetMatrix[3][0], m31 = offsetMatrix[3][1], m32 = offsetMatrix[3][2];
+    double minX = (std::numeric_limits<double>::max)();
+    double minY = (std::numeric_limits<double>::max)();
+    double minZ = (std::numeric_limits<double>::max)();
+    double maxX = -(std::numeric_limits<double>::max)();
+    double maxY = -(std::numeric_limits<double>::max)();
+    double maxZ = -(std::numeric_limits<double>::max)();
 
-        const float* rawPts = meshFn.getRawPoints(&status);
-        if (status && rawPts) {
-            for (int i = 0; i < curNumVerts; ++i) {
-                const double x = static_cast<double>(rawPts[3 * i + 0]);
-                const double y = static_cast<double>(rawPts[3 * i + 1]);
-                const double z = static_cast<double>(rawPts[3 * i + 2]);
-                worldVertices_[static_cast<size_t>(i)] = glm::dvec3(
-                    x * m00 + y * m10 + z * m20 + m30,
-                    x * m01 + y * m11 + z * m21 + m31,
-                    x * m02 + y * m12 + z * m22 + m32
-                );
-            }
-        } else {
-            MPointArray pts;
-            status = meshFn.getPoints(pts, MSpace::kObject);
-            CHECK_MSTATUS_AND_RETURN_IT(status);
-            for (int i = 0; i < curNumVerts; ++i) {
-                const MPoint& p = pts[static_cast<unsigned int>(i)];
-                worldVertices_[static_cast<size_t>(i)] = glm::dvec3(
-                    p.x * m00 + p.y * m10 + p.z * m20 + m30,
-                    p.x * m01 + p.y * m11 + p.z * m21 + m31,
-                    p.x * m02 + p.y * m12 + p.z * m22 + m32
-                );
-            }
+    const double m00 = offsetMatrix[0][0], m01 = offsetMatrix[0][1], m02 = offsetMatrix[0][2];
+    const double m10 = offsetMatrix[1][0], m11 = offsetMatrix[1][1], m12 = offsetMatrix[1][2];
+    const double m20 = offsetMatrix[2][0], m21 = offsetMatrix[2][1], m22 = offsetMatrix[2][2];
+    const double m30 = offsetMatrix[3][0], m31 = offsetMatrix[3][1], m32 = offsetMatrix[3][2];
+
+    const float* rawPts = meshFn.getRawPoints(&status);
+    if (status && rawPts) {
+        for (int i = 0; i < curNumVerts; ++i) {
+            const double x = static_cast<double>(rawPts[3 * i + 0]);
+            const double y = static_cast<double>(rawPts[3 * i + 1]);
+            const double z = static_cast<double>(rawPts[3 * i + 2]);
+            const double wx = x * m00 + y * m10 + z * m20 + m30;
+            const double wy = x * m01 + y * m11 + z * m21 + m31;
+            const double wz = x * m02 + y * m12 + z * m22 + m32;
+            worldVertices_[static_cast<size_t>(i)] = glm::dvec3(wx, wy, wz);
+            minX = (std::min)(minX, wx);
+            minY = (std::min)(minY, wy);
+            minZ = (std::min)(minZ, wz);
+            maxX = (std::max)(maxX, wx);
+            maxY = (std::max)(maxY, wy);
+            maxZ = (std::max)(maxZ, wz);
+        }
+    } else {
+        MPointArray pts;
+        status = meshFn.getPoints(pts, MSpace::kObject);
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+        for (int i = 0; i < curNumVerts; ++i) {
+            const MPoint& p = pts[static_cast<unsigned int>(i)];
+            const double wx = p.x * m00 + p.y * m10 + p.z * m20 + m30;
+            const double wy = p.x * m01 + p.y * m11 + p.z * m21 + m31;
+            const double wz = p.x * m02 + p.y * m12 + p.z * m22 + m32;
+            worldVertices_[static_cast<size_t>(i)] = glm::dvec3(wx, wy, wz);
+            minX = (std::min)(minX, wx);
+            minY = (std::min)(minY, wy);
+            minZ = (std::min)(minZ, wz);
+            maxX = (std::max)(maxX, wx);
+            maxY = (std::max)(maxY, wy);
+            maxZ = (std::max)(maxZ, wz);
         }
     }
+    worldBounds_ = MBoundingBox(MPoint(minX, minY, minZ), MPoint(maxX, maxY, maxZ));
 
     // Commit geometry & scene: first time builds dynamic BVH, subsequent calls refit in-place
     if (geom_ && scene_) {
         rtcCommitGeometry(geom_);
+        if (rtcGetDeviceError(dev) != RTC_ERROR_NONE) {
+            lastStateHash_ = 0;
+            return MStatus::kFailure;
+        }
         rtcCommitScene(scene_);
+        if (rtcGetDeviceError(dev) != RTC_ERROR_NONE) {
+            lastStateHash_ = 0;
+            return MStatus::kFailure;
+        }
     }
 
+    lastStateHash_ = stateHash;
     return MStatus::kSuccess;
 }
 
@@ -290,7 +440,7 @@ MStatus EmbreeKernel::build(const MObject& meshObject, const MBoundingBox& /*bbo
     return update(meshObject, offsetMatrix);
 }
 
-void EmbreeKernel::collide(
+bool EmbreeKernel::collide(
     const EmbreeKernel& other,
     std::unordered_set<int>& outFacesA,
     std::unordered_set<int>& outFacesB
@@ -300,7 +450,16 @@ void EmbreeKernel::collide(
     outFacesB.clear();
 
     if (!scene_ || !other.scene_ || triToFaceId_.empty() || other.triToFaceId_.empty()) {
-        return;
+        return true;
+    }
+
+    if (!intersectBoxBox(worldBounds_, other.worldBounds_)) {
+        return true;
+    }
+
+    RTCDevice dev = device();
+    if (!dev || dev != other.device()) {
+        return false;
     }
 
     std::unique_ptr<std::atomic<uint8_t>[]> hitA(new std::atomic<uint8_t>[static_cast<size_t>(numPolygons_)]);
@@ -315,6 +474,12 @@ void EmbreeKernel::collide(
     CollideContext ctx{ this, &other, hitA.get(), hitB.get() };
     rtcCollide(scene_, other.scene_, EmbreeKernel::collideCallback, &ctx);
 
+    if (rtcGetDeviceError(dev) != RTC_ERROR_NONE) {
+        outFacesA.clear();
+        outFacesB.clear();
+        return false;
+    }
+
     for (int i = 0; i < numPolygons_; ++i) {
         if (hitA[static_cast<size_t>(i)].load(std::memory_order_relaxed)) {
             outFacesA.insert(i);
@@ -325,6 +490,7 @@ void EmbreeKernel::collide(
             outFacesB.insert(i);
         }
     }
+    return true;
 }
 
 std::vector<TriangleData> EmbreeKernel::intersectKernelTriangle(const TriangleData& triangleB) const

@@ -27,6 +27,7 @@ void rtcSetGeometryUserPrimitiveCount(RTCGeometry geometry, unsigned int userPri
 void rtcSetGeometryUserData(RTCGeometry geometry, void* ptr);
 void rtcSetGeometryBoundsFunction(RTCGeometry geometry, RTCBoundsFunction bounds, void* userPtr);
 void rtcCommitGeometry(RTCGeometry geometry);
+enum RTCError rtcGetDeviceError(RTCDevice device);
 
 #ifdef __cplusplus
 }

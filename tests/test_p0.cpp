@@ -155,13 +155,18 @@ static bool triTriIntersect(const MPoint& a0, const MPoint& a1, const MPoint& a2
     Vec3 una = na * (1.0 / norm(na));
     Vec3 unb = nb * (1.0 / norm(nb));
 
-    // Check coplanarity
-    double dA0 = std::fabs(dot(unb, A[0] - B[0]));
-    double dA1 = std::fabs(dot(unb, A[1] - B[0]));
-    double dA2 = std::fabs(dot(unb, A[2] - B[0]));
-    double planeEps = 1e-9 * scale;
-    if (dA0 <= planeEps && dA1 <= planeEps && dA2 <= planeEps) {
-        return coplanarTrisIntersect(A, B, una, scale);
+    // Check coplanarity ONLY when normals are parallel
+    double dLen = norm(cross(una, unb));
+    if (dLen <= 1e-9) {
+        double coordScaleB = std::max({ std::sqrt(sB2), norm(B[0]), norm(B[1]), norm(B[2]) });
+        double planeEps = 1e-12 * coordScaleB;
+        double dB0 = std::fabs(dot(una, B[0]));
+        double dB1 = std::fabs(dot(una, B[1]));
+        double dB2 = std::fabs(dot(una, B[2]));
+        if (dB0 <= planeEps && dB1 <= planeEps && dB2 <= planeEps) {
+            return coplanarTrisIntersect(A, B, una, scale);
+        }
+        return false;
     }
 
     // Two non-coplanar triangles intersect iff at least one edge of A intersects B
@@ -349,6 +354,43 @@ int main() {
     checkPair("Tiny scale 1e-3 intersecting",
               {0,0,0}, {1e-3,0,0}, {0,1e-3,0},
               {2e-4,2e-4,-5e-4}, {2e-4,2e-4,5e-4}, {5e-4,2e-4,0}, true);
+
+    // 1f-bis. Cross-scale counterexamples (mim-5ha.3: large floor vs tiny piercing / shallow-angle floating)
+    checkPair("Cross-scale large floor vs tiny perpendicular piercing (no FN)",
+              {0,0,0}, {1e6,0,0}, {0,1e6,0},
+              {1,1,-1e-4}, {1,1,1e-4}, {1+1e-4,1,0}, true);
+    checkPair("Cross-scale large floor vs tiny perpendicular piercing reversed (no FN)",
+              {1,1,-1e-4}, {1,1,1e-4}, {1+1e-4,1,0},
+              {0,0,0}, {1e6,0,0}, {0,1e6,0}, true);
+    checkPair("Cross-scale large floor vs shallow-angle floating non-touching (no FP)",
+              {0,0,0}, {1e6,0,0}, {0,1e6,0},
+              {1,1,3e-6}, {2,1,3.5e-6}, {1,2,4e-6}, false);
+
+    // 1f-ter. getVertexChecksum / getVertexChecksum64 sign-bit flip collision regressions (mim-5ha.2)
+    {
+        TestMeshData unitTri;
+        unitTri.faces.push_back({{{MPoint(0, 0, 0), MPoint(1, 0, 0), MPoint(0, 1, 0)}}});
+        MObject obj(&unitTri);
+
+        MMatrix tPos, tNeg;
+        tPos[3][0] = 5.0; tPos[3][1] = 0.0; tPos[3][2] = 3.0;
+        tNeg[3][0] = -5.0; tNeg[3][1] = 0.0; tNeg[3][2] = -3.0;
+        CHECK_EQ(getVertexChecksum(obj, tPos) != getVertexChecksum(obj, tNeg), true,
+                 "getVertexChecksum distinct for translate (5,0,3) vs (-5,0,-3)");
+        CHECK_EQ(getVertexChecksum64(obj, tPos) != getVertexChecksum64(obj, tNeg), true,
+                 "getVertexChecksum64 distinct for translate (5,0,3) vs (-5,0,-3)");
+
+        MMatrix ident, scaleNeg;
+        scaleNeg[0][0] = -1.0; scaleNeg[1][1] = 1.0; scaleNeg[2][2] = -1.0;
+        CHECK_EQ(getVertexChecksum(obj, ident) != getVertexChecksum(obj, scaleNeg), true,
+                 "getVertexChecksum distinct for identity vs scale(-1,1,-1)");
+        CHECK_EQ(getVertexChecksum64(obj, ident) != getVertexChecksum64(obj, scaleNeg), true,
+                 "getVertexChecksum64 distinct for identity vs scale(-1,1,-1)");
+
+        // Topology hash parameter differentiates identical geometry with different topology hash
+        CHECK_EQ(getVertexChecksum64(obj, ident, 111ULL) != getVertexChecksum64(obj, ident, 222ULL), true,
+                 "getVertexChecksum64 incorporates topologyHash");
+    }
 
     // 1g. Random narrow-phase stress test (500 pairs)
     {

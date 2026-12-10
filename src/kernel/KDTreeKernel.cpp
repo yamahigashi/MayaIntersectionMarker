@@ -4,7 +4,21 @@
 #include <maya/MBoundingBox.h>
 #include <maya/MMatrix.h>
 
+#include <type_traits>
 #include <vector>
+
+namespace {
+template <typename Fn>
+inline bool callMayaOk(Fn&& fn)
+{
+    if constexpr (std::is_same_v<std::invoke_result_t<Fn>, MStatus>) {
+        return fn() == MStatus::kSuccess;
+    } else {
+        fn();
+        return true;
+    }
+}
+} // namespace
 
 
 std::vector<TriangleData> KDTreeKernel::extractTriangles(
@@ -17,13 +31,18 @@ std::vector<TriangleData> KDTreeKernel::extractTriangles(
     MItMeshPolygon itPoly(meshObject);
     for(; !itPoly.isDone(); itPoly.next()) {
 
-        int numTriangles;
-        itPoly.numTriangles(numTriangles);
+        int numTriangles = 0;
+        if (!callMayaOk([&]() { return itPoly.numTriangles(numTriangles); }) || numTriangles <= 0) {
+            continue;
+        }
 
         for (int triangleId=0; triangleId < numTriangles; ++triangleId) {
             MPointArray points;
             MIntArray vertexList;
-            itPoly.getTriangle(triangleId, points, vertexList, MSpace::kObject);
+            if (!callMayaOk([&]() { return itPoly.getTriangle(triangleId, points, vertexList, MSpace::kObject); }) ||
+                points.length() < 3) {
+                continue;
+            }
             TriangleData triangle(
                     itPoly.index(),
                     triangleId,
