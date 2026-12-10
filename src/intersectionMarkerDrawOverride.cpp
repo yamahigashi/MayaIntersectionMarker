@@ -90,15 +90,11 @@ MUserData* IntersectionMarkerDrawOverride::prepareForDraw(
 
     // Trigger DG compute() if inputs are dirty.
     int dummyCheckA = 0;
-    const bool self = MPlug(drawNode, node->selfIntersection).asBool(&status);
-    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: selfIntersection read failed");
     status = node->getChecksumA(dummyCheckA);
     CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: getChecksumA failed");
-    if (!self) {
-        int dummyCheckB = 0;
-        status = node->getChecksumB(dummyCheckB);
-        CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: getChecksumB failed");
-    }
+    int dummyCheckB = 0;
+    status = node->getChecksumB(dummyCheckB);
+    CHECK_MSTATUS_AND_RETURN_DATA("prepareForDraw: getChecksumB failed");
 
     auto readColor = [&](const MObject& attr, MColor& color) -> MStatus {
         MStatus result;
@@ -157,7 +153,7 @@ MUserData* IntersectionMarkerDrawOverride::prepareForDraw(
     MPlug showMeshAPlug = depNodeFn.findPlug("showMeshA", false, &status);
     const bool showMeshA = status ? showMeshAPlug.asBool() : true;
     MPlug showMeshBPlug = depNodeFn.findPlug("showMeshB", false, &status);
-    const bool showMeshB = !self && (status ? showMeshBPlug.asBool() : true);
+    const bool showMeshB = status ? showMeshBPlug.asBool() : true;
 
     const bool primaryTrianglesCached = node->buildDrawTrianglesFromEmbreeCache(
         showMeshA, showMeshB, data->trianglesA, data->trianglesB, data->lines);
