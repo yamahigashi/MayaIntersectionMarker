@@ -159,10 +159,9 @@ MUserData* IntersectionMarkerDrawOverride::prepareForDraw(
     MPlug showMeshBPlug = depNodeFn.findPlug("showMeshB", false, &status);
     const bool showMeshB = !self && (status ? showMeshBPlug.asBool() : true);
 
-    if (node->buildDrawTrianglesFromEmbreeCache(showMeshA, showMeshB, data->trianglesA, data->trianglesB, data->lines)) {
-        return data;
-    }
-    if (!node->hasIntersectedFaces(showMeshA, showMeshB)) {
+    const bool primaryTrianglesCached = node->buildDrawTrianglesFromEmbreeCache(
+        showMeshA, showMeshB, data->trianglesA, data->trianglesB, data->lines);
+    if (primaryTrianglesCached || !node->hasIntersectedFaces(showMeshA, showMeshB)) {
         return data;
     }
 

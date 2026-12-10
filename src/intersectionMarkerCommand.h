@@ -4,6 +4,8 @@
 */
 #pragma once
 
+#include <vector>
+
 #include <maya/MDagModifier.h>
 #include <maya/MDagPath.h>
 #include <maya/MDGModifier.h>
@@ -32,13 +34,11 @@ public:
     static MString      COMMAND_NAME;
 
 private:    
-    MDagPath            meshA;
-    MDagPath            meshB;
+    std::vector<MDagPath> meshes_;
     MObject             markerNode;
     MObject             xformNode;
     MDagModifier        dagMod_;
     MDGModifier         dgMod_;
-    bool                selfIntersection_ = false;
     bool                modifiersReady_;
     bool                undoable_;
 };

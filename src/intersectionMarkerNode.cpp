@@ -19,9 +19,11 @@
 #include <unordered_set>
 #include <vector>
 
+#include <maya/MArrayDataHandle.h>
 #include <maya/MDagPath.h>
 #include <maya/MDataBlock.h>
 #include <maya/MDGContext.h>
+#include <maya/MFnCompoundAttribute.h>
 #include <maya/MFnData.h>
 #include <maya/MIntArray.h>
 #include <maya/MItMeshPolygon.h>
@@ -56,6 +58,12 @@ MObject IntersectionMarkerNode::smoothMeshA;
 MObject IntersectionMarkerNode::smoothMeshB;
 MObject IntersectionMarkerNode::offsetMatrixA;
 MObject IntersectionMarkerNode::offsetMatrixB;
+MObject IntersectionMarkerNode::extraMeshesB;
+MObject IntersectionMarkerNode::extraMeshB;
+MObject IntersectionMarkerNode::extraSmoothMeshB;
+MObject IntersectionMarkerNode::extraSmoothModeB;
+MObject IntersectionMarkerNode::extraSmoothLevelB;
+MObject IntersectionMarkerNode::extraOffsetMatrixB;
 MObject IntersectionMarkerNode::restIntersected;
 
 MObject IntersectionMarkerNode::vertexChecksumA;
@@ -207,6 +215,27 @@ MStatus IntersectionMarkerNode::initialize()
     offsetMatrixB = mAttr.create(OFFSET_MATRIX_B, OFFSET_MATRIX_B);
     status = addAttribute(offsetMatrixB);
     CHECK_MSTATUS_AND_RETURN_IT(status);
+
+    MFnCompoundAttribute compound;
+    extraMeshesB = compound.create("extraMeshesB", "emb", &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    CHECK_MSTATUS_AND_RETURN_IT(compound.setArray(true));
+    CHECK_MSTATUS_AND_RETURN_IT(compound.setUsesArrayDataBuilder(true));
+    extraMeshB = tInputAttr.create("extraMeshB", "embi", MFnData::kMesh, MObject::kNullObj, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    extraSmoothMeshB = tInputAttr.create("extraSmoothMeshB", "emsb", MFnData::kMesh, MObject::kNullObj, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    extraSmoothModeB = nAttr.create("extraSmoothModeB", "esmb", MFnNumericData::kInt, 0, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    extraSmoothLevelB = nAttr.create("extraSmoothLevelB", "eslb", MFnNumericData::kInt, 2, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    extraOffsetMatrixB = mAttr.create("extraOffsetMatrixB", "eomb", MFnMatrixAttribute::kDouble, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    CHECK_MSTATUS_AND_RETURN_IT(mAttr.setDefault(MMatrix::identity));
+    for (const auto& child : {extraMeshB, extraSmoothMeshB, extraSmoothModeB, extraSmoothLevelB, extraOffsetMatrixB}) {
+        CHECK_MSTATUS_AND_RETURN_IT(compound.addChild(child));
+    }
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(extraMeshesB));
 
     // Showing Result of Intersection
     showMeshA = nAttr.create(SHOW_MESH_A, SHOW_MESH_A, MFnNumericData::kBoolean, 1);
@@ -367,6 +396,12 @@ MStatus IntersectionMarkerNode::initialize()
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(selfIntersection, vertexChecksumA));
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(selfIntersection, vertexChecksumB));
 
+    for (const auto& input : {extraMeshesB, extraMeshB, extraSmoothMeshB, extraSmoothModeB, extraSmoothLevelB, extraOffsetMatrixB}) {
+        for (const auto& output : {vertexChecksumB, outputIntersected, outIntersectedFacesA, outIntersectedFacesB}) {
+            CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(input, output));
+        }
+    }
+
     // Add dependencies
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(smoothModeA, vertexChecksumA));
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(smoothModeB, vertexChecksumB));
@@ -406,6 +441,7 @@ MStatus IntersectionMarkerNode::preEvaluation(
     if (context.isNormal()) {
         MStatus status;
         bool dirty = evaluationNode.dirtyPlugExists(vertexChecksumA, &status);
+        dirty = dirty || evaluationNode.dirtyPlugExists(vertexChecksumB, &status);
         dirty = dirty || evaluationNode.dirtyPlugExists(meshA, &status);
         dirty = dirty || evaluationNode.dirtyPlugExists(meshB, &status);
         dirty = dirty || evaluationNode.dirtyPlugExists(smoothMeshA, &status);
@@ -445,6 +481,7 @@ MStatus IntersectionMarkerNode::postEvaluation(
         MStatus status;
         const bool dirty =
             (evaluationNode.dirtyPlugExists(vertexChecksumA, &status) && status) ||
+            (evaluationNode.dirtyPlugExists(vertexChecksumB, &status) && status) ||
             (evaluationNode.dirtyPlugExists(meshA, &status) && status) ||
             (evaluationNode.dirtyPlugExists(meshB, &status) && status) ||
             (evaluationNode.dirtyPlugExists(smoothMeshA, &status) && status) ||
@@ -576,6 +613,37 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
     const bool validB = !meshBObject.isNull() && (statusB = meshBFn.setObject(meshBObject)) &&
                         meshBFn.numPolygons() > 0 && meshBFn.numVertices() > 0;
 
+    struct ExtraMesh {
+        MObject mesh;
+        MMatrix offset;
+        unsigned int logicalIndex;
+        uint64_t stateHash;
+    };
+    std::vector<ExtraMesh> extras;
+    if (!self && validA) {
+        MArrayDataHandle array = dataBlock.inputArrayValue(extraMeshesB, &status);
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+        const unsigned int count = array.elementCount(&status);
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+        for (unsigned int i = 0; i < count; ++i) {
+            if (i > 0) {
+                CHECK_MSTATUS_AND_RETURN_IT(array.next());
+            }
+            MDataHandle element = array.inputValue(&status);
+            CHECK_MSTATUS_AND_RETURN_IT(status);
+            const int mode = element.child(extraSmoothModeB).asInt();
+            MObject mesh = element.child(mode ? extraSmoothMeshB : extraMeshB).asMesh();
+            MFnMesh fn;
+            if (mesh.isNull() || !fn.setObject(mesh) || fn.numPolygons() == 0 || fn.numVertices() == 0) {
+                continue;
+            }
+            const MMatrix offset = element.child(extraOffsetMatrixB).asMatrix();
+            const unsigned int index = array.elementIndex(&status);
+            CHECK_MSTATUS_AND_RETURN_IT(status);
+            extras.push_back({mesh, offset, index, hashCombine64(getVertexChecksum64(fn, offset), mode)});
+        }
+    }
+
     auto writeFaces = [&](const MObject& attr, std::vector<int> faces) -> MStatus {
         std::sort(faces.begin(), faces.end());
         faces.erase(std::unique(faces.begin(), faces.end()), faces.end());
@@ -612,12 +680,14 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
     };
 
     // Disconnected, null, or empty mesh: clear stale viewport results immediately.
-    if (!validA || (!self && !validB)) {
+    if (!validA || (!self && !validB && extras.empty())) {
         if (isNormalContext) {
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 hitFacesA_.clear();
                 hitFacesB_.clear();
+                extraHitFacesB_.clear();
+                extraEmbreeB_.clear();
                 linePoints_.clear();
                 lastRenderCheckA_ = 0;
                 lastRenderCheckB_ = 0;
@@ -632,7 +702,7 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
 
     // Compute 64-bit geometry + transform checksums
     const uint64_t stateHashA = hashCombine64(getVertexChecksum64(meshAFn, offsetA), static_cast<uint64_t>(smoothModeAVal));
-    const uint64_t stateHashB = self ? 0 : hashCombine64(getVertexChecksum64(meshBFn, offsetB), static_cast<uint64_t>(smoothModeBVal));
+    const uint64_t stateHashB = !validB ? 0 : hashCombine64(getVertexChecksum64(meshBFn, offsetB), static_cast<uint64_t>(smoothModeBVal));
 
     // Helper for Octree / KDTree evaluation (pure local, no member mutation)
     auto runNonEmbreeKernel = [&](std::vector<int>& outA, std::vector<int>& outB) -> MStatus {
@@ -682,123 +752,105 @@ MStatus IntersectionMarkerNode::compute(const MPlug &plug, MDataBlock &dataBlock
         return MStatus::kFailure;
     };
 
-    auto collide = [&](const EmbreeKernel& a, const EmbreeKernel* b, CacheResultType& res) {
-        auto* lines = collectLines ? &res.linePoints : nullptr;
-        return self ? a.collideSelf(res.facesA, lines) : a.collide(*b, res.facesA, res.facesB, lines);
+    std::unique_ptr<EmbreeKernel> localA, localB;
+    std::vector<std::unique_ptr<EmbreeKernel>> localExtras;
+    std::unique_lock<std::mutex> lock(stateMutex_, std::defer_lock);
+    if (isNormalContext) {
+        lock.lock();
+    }
+    auto& a = isNormalContext ? embreeA_ : localA;
+    auto& b = isNormalContext ? embreeB_ : localB;
+    auto& extraKernels = isNormalContext ? extraEmbreeB_ : localExtras;
+    auto updateKernel = [](std::unique_ptr<EmbreeKernel>& kernel, MFnMesh& fn,
+                           const MMatrix& offset, uint64_t hash) {
+        if (!kernel) kernel = std::make_unique<EmbreeKernel>();
+        return kernel->update(fn, offset, hash);
     };
 
-    // Non-normal MDGContext (e.g. getAttr -time, background Cached Playback):
-    // evaluate completely locally without mutating viewport state or persistent Embree scenes.
-    if (!isNormalContext) {
-        CacheResultType res;
-        uint64_t keyCheckA = stateHashA;
-        uint64_t keyCheckB = stateHashB;
+    const bool previouslyComputed = isNormalContext && hasComputed_;
+    if (isNormalContext) hasComputed_ = false;
+    uint64_t checkA = stateHashA;
+    uint64_t checkB = stateHashB;
+    if (kernelVal == 0 || !extras.empty()) {
+        status = updateKernel(a, meshAFn, offsetA, stateHashA);
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+        checkA = hashCombine64(checkA, a->topologyHash());
+    }
+    if (kernelVal == 0 && validB) {
+        status = updateKernel(b, meshBFn, offsetB, stateHashB);
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+        checkB = hashCombine64(checkB, b->topologyHash());
+    }
+    extraKernels.resize(extras.size());
+    for (size_t i = 0; i < extras.size(); ++i) {
+        auto& extra = extras[i];
+        MFnMesh fn(extra.mesh, &status);
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+        status = updateKernel(extraKernels[i], fn, extra.offset, extra.stateHash);
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+        checkB = hashCombine64(checkB, extra.logicalIndex);
+        checkB = hashCombine64(checkB, extra.stateHash);
+        checkB = hashCombine64(checkB, extraKernels[i]->topologyHash());
+    }
 
-        if (kernelVal == 0) {
-            EmbreeKernel localA;
-            EmbreeKernel localB;
-            status = localA.update(meshAFn, offsetA, stateHashA);
-            CHECK_MSTATUS_AND_RETURN_IT(status);
+    const uint64_t displayFlagsA =
+        static_cast<uint64_t>(showA ? 1U : 0U) |
+        (static_cast<uint64_t>(collectLines) << 1) |
+        (static_cast<uint64_t>(self) << 2) |
+        (static_cast<uint64_t>(static_cast<uint16_t>(kernelVal)) << 8) |
+        (static_cast<uint64_t>(static_cast<uint16_t>(modeVal)) << 24);
+    const uint64_t renderCheckA = hashCombine64(checkA, displayFlagsA);
+    const uint64_t renderCheckB = self ? 0 : hashCombine64(checkB, static_cast<uint64_t>(showB));
+    if (previouslyComputed && lastRenderCheckA_ == renderCheckA && lastRenderCheckB_ == renderCheckB) {
+        hasComputed_ = true;
+        return writeOutputsAndClean(foldChecksum64(renderCheckA), foldChecksum64(renderCheckB), hitFacesA_, hitFacesB_);
+    }
 
-            keyCheckA = hashCombine64(stateHashA, localA.topologyHash());
-            if (!self) {
-                status = localB.update(meshBFn, offsetB, stateHashB);
-                CHECK_MSTATUS_AND_RETURN_IT(status);
-                keyCheckB = hashCombine64(stateHashB, localB.topologyHash());
-            }
-            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal, collectLines, self };
-            if (!cache_.tryGet(key, res)) {
-                if (!collide(localA, &localB, res)) {
-                    return MStatus::kFailure;
-                }
-                cache_.put(key, res);
-            }
-        } else {
-            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal, collectLines, self };
-            if (!cache_.tryGet(key, res)) {
+    CacheKeyType key{checkA, checkB, kernelVal, modeVal, collectLines, self};
+    CacheResultType res;
+    if (!cache_.tryGet(key, res)) {
+        auto* lines = collectLines ? &res.linePoints : nullptr;
+        if (self) {
+            if (!a->collideSelf(res.facesA, lines)) return MStatus::kFailure;
+        } else if (validB) {
+            if (kernelVal == 0) {
+                if (!a->collide(*b, res.facesA, res.facesB, lines)) return MStatus::kFailure;
+            } else {
                 status = runNonEmbreeKernel(res.facesA, res.facesB);
                 CHECK_MSTATUS_AND_RETURN_IT(status);
-                cache_.put(key, res);
             }
         }
-
-        return writeOutputsAndClean(foldChecksum64(keyCheckA), foldChecksum64(keyCheckB), res.facesA, res.facesB);
-    }
-
-    // Normal evaluation context: serialize access to persistent node state against VP2 DrawOverride.
-    uint64_t renderCheckA = 0;
-    uint64_t renderCheckB = 0;
-    bool stateUpdated = false;
-
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-
-        uint64_t keyCheckA = stateHashA;
-        uint64_t keyCheckB = stateHashB;
-
-        if (kernelVal == 0) {
-            if (!embreeA_) {
-                embreeA_ = std::make_unique<EmbreeKernel>();
+        res.extraFacesB.resize(extras.size());
+        std::vector<int> pairFacesA;
+        std::vector<glm::dvec3> pairLines;
+        for (size_t i = 0; i < extras.size(); ++i) {
+            if (!a->collide(*extraKernels[i], pairFacesA, res.extraFacesB[i], collectLines ? &pairLines : nullptr)) {
+                return MStatus::kFailure;
             }
-            if (!self && !embreeB_) {
-                embreeB_ = std::make_unique<EmbreeKernel>();
-            }
-            // Passing stateHash skips vertex transform & rtcCommit* on stationary meshes.
-            status = embreeA_->update(meshAFn, offsetA, stateHashA);
-            CHECK_MSTATUS_AND_RETURN_IT(status);
-
-            keyCheckA = hashCombine64(stateHashA, embreeA_->topologyHash());
-            if (!self) {
-                status = embreeB_->update(meshBFn, offsetB, stateHashB);
-                CHECK_MSTATUS_AND_RETURN_IT(status);
-                keyCheckB = hashCombine64(stateHashB, embreeB_->topologyHash());
-            }
+            res.facesA.insert(res.facesA.end(), pairFacesA.begin(), pairFacesA.end());
+            res.linePoints.insert(res.linePoints.end(), pairLines.begin(), pairLines.end());
         }
-
-        const uint64_t displayFlagsA =
-            static_cast<uint64_t>(showA ? 1U : 0U) |
-            (static_cast<uint64_t>(collectLines) << 1) |
-            (static_cast<uint64_t>(self) << 2) |
-            (static_cast<uint64_t>(static_cast<uint16_t>(kernelVal)) << 8) |
-            (static_cast<uint64_t>(static_cast<uint16_t>(modeVal)) << 24);
-        renderCheckA = hashCombine64(keyCheckA, displayFlagsA);
-        renderCheckB = self ? 0 : hashCombine64(keyCheckB, static_cast<uint64_t>(showB ? 1U : 0U));
-
-        if (!hasComputed_ ||
-            lastRenderCheckA_ != renderCheckA ||
-            lastRenderCheckB_ != renderCheckB ||
-            lastKernelType_ != kernelVal ||
-            lastCollisionMode_ != modeVal) {
-            CacheKeyType key{ keyCheckA, keyCheckB, kernelVal, modeVal, collectLines, self };
-            CacheResultType res;
-            if (!cache_.tryGet(key, res)) {
-                if (kernelVal == 0) {
-                    if (!collide(*embreeA_, embreeB_.get(), res)) {
-                        return MStatus::kFailure;
-                    }
-                } else {
-                    status = runNonEmbreeKernel(res.facesA, res.facesB);
-                    CHECK_MSTATUS_AND_RETURN_IT(status);
-                }
-                cache_.put(key, res);
-            }
-            hitFacesA_ = std::move(res.facesA);
-            hitFacesB_ = std::move(res.facesB);
-            linePoints_ = std::move(res.linePoints);
-
-            lastRenderCheckA_ = renderCheckA;
-            lastRenderCheckB_ = renderCheckB;
-            lastKernelType_ = kernelVal;
-            lastCollisionMode_ = modeVal;
-            hasComputed_ = true;
-            stateUpdated = true;
-        }
-        status = writeOutputsAndClean(foldChecksum64(renderCheckA), foldChecksum64(renderCheckB), hitFacesA_, hitFacesB_);
-        CHECK_MSTATUS_AND_RETURN_IT(status);
+        std::sort(res.facesA.begin(), res.facesA.end());
+        res.facesA.erase(std::unique(res.facesA.begin(), res.facesA.end()), res.facesA.end());
+        cache_.put(key, res);
     }
-    if (stateUpdated) {
-        MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
+    if (!isNormalContext) {
+        return writeOutputsAndClean(foldChecksum64(checkA), foldChecksum64(checkB), res.facesA, res.facesB);
     }
+
+    status = writeOutputsAndClean(foldChecksum64(renderCheckA), foldChecksum64(renderCheckB), res.facesA, res.facesB);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    hitFacesA_ = std::move(res.facesA);
+    hitFacesB_ = std::move(res.facesB);
+    extraHitFacesB_ = std::move(res.extraFacesB);
+    linePoints_ = std::move(res.linePoints);
+    lastRenderCheckA_ = renderCheckA;
+    lastRenderCheckB_ = renderCheckB;
+    lastKernelType_ = kernelVal;
+    lastCollisionMode_ = modeVal;
+    hasComputed_ = true;
+    lock.unlock();
+    MHWRender::MRenderer::setGeometryDrawDirty(thisMObject());
 
     return MStatus::kSuccess;
 }
@@ -983,7 +1035,11 @@ void IntersectionMarkerNode::getRenderChecksums(uint64_t& outCheckA, uint64_t& o
 bool IntersectionMarkerNode::hasIntersectedFaces(bool showA, bool showB) const
 {
     std::lock_guard<std::mutex> lock(stateMutex_);
-    return (showA && !hitFacesA_.empty()) || (showB && !hitFacesB_.empty());
+    if (!hasComputed_) return false;
+    return (showA && !hitFacesA_.empty()) ||
+           (showB && (!hitFacesB_.empty() ||
+                      std::any_of(extraHitFacesB_.begin(), extraHitFacesB_.end(),
+                                  [](const std::vector<int>& faces) { return !faces.empty(); })));
 }
 
 
@@ -995,18 +1051,21 @@ bool IntersectionMarkerNode::buildDrawTrianglesFromEmbreeCache(
     MPointArray& outLines
 ) const {
     std::lock_guard<std::mutex> lock(stateMutex_);
-    if (lastKernelType_ != 0 || !embreeA_ || (!hitFacesB_.empty() && !embreeB_)) {
-        return false;
+    if (!hasComputed_) return false;
+    if (showB) {
+        for (size_t i = 0; i < extraHitFacesB_.size(); ++i) {
+            appendEmbreeCachedTriangles(*extraEmbreeB_[i], extraHitFacesB_[i], outTrianglesB);
+        }
     }
-
+    for (const auto& point : linePoints_) {
+        outLines.append(MPoint(point.x, point.y, point.z));
+    }
+    if (lastKernelType_ != 0) return false;
     if (showA && !hitFacesA_.empty()) {
         appendEmbreeCachedTriangles(*embreeA_, hitFacesA_, outTrianglesA);
     }
     if (showB && !hitFacesB_.empty()) {
         appendEmbreeCachedTriangles(*embreeB_, hitFacesB_, outTrianglesB);
-    }
-    for (const auto& point : linePoints_) {
-        outLines.append(MPoint(point.x, point.y, point.z));
     }
     return true;
 }

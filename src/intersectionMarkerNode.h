@@ -93,6 +93,7 @@ struct CacheKeyHash {
 struct CacheResultType {
     std::vector<int> facesA;
     std::vector<int> facesB;
+    std::vector<std::vector<int>> extraFacesB;
     std::vector<glm::dvec3> linePoints;
 };
 
@@ -207,6 +208,12 @@ public:
     static MObject      smoothMeshB;
     static MObject      offsetMatrixA;
     static MObject      offsetMatrixB;
+    static MObject      extraMeshesB;
+    static MObject      extraMeshB;
+    static MObject      extraSmoothMeshB;
+    static MObject      extraSmoothModeB;
+    static MObject      extraSmoothLevelB;
+    static MObject      extraOffsetMatrixB;
     static MObject      restIntersected;
 
     static MObject      vertexChecksumA;
@@ -247,6 +254,8 @@ private:
     mutable std::mutex  stateMutex_;
     std::unique_ptr<EmbreeKernel> embreeA_;
     std::unique_ptr<EmbreeKernel> embreeB_;
+    std::vector<std::unique_ptr<EmbreeKernel>> extraEmbreeB_;
+    std::vector<std::vector<int>> extraHitFacesB_;
     std::vector<int>    hitFacesA_;
     std::vector<int>    hitFacesB_;
     std::vector<glm::dvec3> linePoints_;

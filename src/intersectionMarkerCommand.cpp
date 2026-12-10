@@ -45,7 +45,7 @@ MSyntax IntersectionMarkerCommand::getSyntax()
 {
     MSyntax syntax;
 
-    syntax.setObjectType(MSyntax::kSelectionList, 1, 2);
+    syntax.setObjectType(MSyntax::kSelectionList, 1);
     syntax.useSelectionAsDefault(true);
 
     syntax.enableQuery(false);
@@ -104,20 +104,14 @@ MStatus IntersectionMarkerCommand::doIt(const MArgList& argList)
     status = argsData.getObjects(selection);
     CHECK_MSTATUS_AND_RETURN_IT(status);
 
-    status = selection.getDagPath(0, this->meshA);
-    CHECK_MSTATUS_AND_RETURN_IT(status);
-
-    selfIntersection_ = selection.length() == 1;
-    if (!selfIntersection_) {
-        status = selection.getDagPath(1, this->meshB);
+    meshes_.resize(selection.length());
+    for (unsigned int i = 0; i < selection.length(); ++i) {
+        status = selection.getDagPath(i, meshes_[i]);
         CHECK_MSTATUS_AND_RETURN_IT(status);
-    }
-
-    if (!resolveNonIntermediateMeshShape(this->meshA) ||
-        (!selfIntersection_ && !resolveNonIntermediateMeshShape(this->meshB)))
-    {
-        MGlobal::displayError("Must select a mesh.");
-        return MStatus::kFailure;
+        if (!resolveNonIntermediateMeshShape(meshes_[i])) {
+            MGlobal::displayError("Must select a mesh.");
+            return MStatus::kFailure;
+        }
     }
 
     return redoIt();
@@ -183,42 +177,49 @@ MStatus IntersectionMarkerCommand::redoIt()
     MFnDependencyNode markerNodeFn(this->markerNode, &status);
     if (!status) return rollbackOnFailure(status);
 
-    auto connectMesh = [&](const MDagPath& path, const char* suffix) -> MStatus {
+    auto connectMesh = [&](const MDagPath& path, const char* suffix, const MPlug* element) -> MStatus {
         MStatus st;
         MFnDagNode meshFn(path, &st);
         CHECK_MSTATUS_AND_RETURN_IT(st);
-        auto connect = [&](const char* sourceName, const char* targetName, bool instanced) -> MStatus {
+        auto connect = [&](const char* sourceName, const char* targetName, MObject& child, bool instanced) -> MStatus {
             MPlug source = meshFn.findPlug(sourceName, false, &st);
             CHECK_MSTATUS_AND_RETURN_IT(st);
             if (instanced) {
                 source = source.elementByLogicalIndex(path.instanceNumber(), &st);
                 CHECK_MSTATUS_AND_RETURN_IT(st);
             }
-            MPlug target = markerNodeFn.findPlug(MString(targetName) + suffix, false, &st);
+            MPlug target = element ? element->child(child, &st) : markerNodeFn.findPlug(MString(targetName) + suffix, false, &st);
             CHECK_MSTATUS_AND_RETURN_IT(st);
             return dgMod_.connect(source, target);
         };
-        st = connect("outMesh", "inMesh", false);
+        st = connect("outMesh", "inMesh", IntersectionMarkerNode::extraMeshB, false);
         CHECK_MSTATUS_AND_RETURN_IT(st);
-        st = connect("outSmoothMesh", "inSmoothMesh", false);
+        st = connect("outSmoothMesh", "inSmoothMesh", IntersectionMarkerNode::extraSmoothMeshB, false);
         CHECK_MSTATUS_AND_RETURN_IT(st);
-        st = connect("displaySmoothMesh", "smoothMode", false);
+        st = connect("displaySmoothMesh", "smoothMode", IntersectionMarkerNode::extraSmoothModeB, false);
         CHECK_MSTATUS_AND_RETURN_IT(st);
-        st = connect("smoothLevel", "smoothLevel", false);
+        st = connect("smoothLevel", "smoothLevel", IntersectionMarkerNode::extraSmoothLevelB, false);
         CHECK_MSTATUS_AND_RETURN_IT(st);
-        return connect("worldMatrix", "offsetMatrix", true);
+        return connect("worldMatrix", "offsetMatrix", IntersectionMarkerNode::extraOffsetMatrixB, true);
     };
 
-    status = connectMesh(meshA, "A");
-    if (!status) return rollbackOnFailure(status);
-    if (selfIntersection_) {
+    for (unsigned int i = 0; i < meshes_.size(); ++i) {
+        if (i < 2) {
+            status = connectMesh(meshes_[i], i == 0 ? "A" : "B", nullptr);
+        } else {
+            MPlug array(this->markerNode, IntersectionMarkerNode::extraMeshesB);
+            MPlug element = array.elementByLogicalIndex(i - 2, &status);
+            if (!status) return rollbackOnFailure(status);
+            status = connectMesh(meshes_[i], "", &element);
+        }
+        if (!status) return rollbackOnFailure(status);
+    }
+    if (meshes_.size() == 1) {
         MPlug mode = markerNodeFn.findPlug(IntersectionMarkerNode::selfIntersection, false, &status);
         if (!status) return rollbackOnFailure(status);
         status = dgMod_.newPlugValueBool(mode, true);
-    } else {
-        status = connectMesh(meshB, "B");
+        if (!status) return rollbackOnFailure(status);
     }
-    if (!status) return rollbackOnFailure(status);
 
     status = this->dgMod_.doIt();
     if (!status) return rollbackOnFailure(status);
